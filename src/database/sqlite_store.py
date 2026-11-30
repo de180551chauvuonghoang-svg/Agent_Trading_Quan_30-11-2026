@@ -119,6 +119,7 @@ class SQLiteStore:
                 ("mae_r", "REAL DEFAULT 0.0"),
                 ("loss_category", "TEXT"),
                 ("lesson_note", "TEXT"),
+                ("gate_mask", "INTEGER DEFAULT 0"),
             ]
             for col_name, col_def in v37_columns:
                 if col_name not in existing_cols:
@@ -179,6 +180,7 @@ class SQLiteStore:
         mae_r: float = 0.0,
         loss_category: Optional[str] = None,
         lesson_note: Optional[str] = None,
+        gate_mask: int = 0,
     ) -> int:
         """Ghi nhận một giao dịch đóng vào SQLite kèm phân loại lệnh thua tự động."""
         def _to_iso(t: Any) -> str:
@@ -208,8 +210,8 @@ class SQLiteStore:
                     entry_price, exit_price, size, gross_pnl, fee_or_spread,
                     funding_or_swap, net_pnl, r_multiple, is_pyramid, exit_reason,
                     pyramid_level, adx_at_entry, holding_bars, mfe_r, mae_r,
-                    loss_category, lesson_note
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    loss_category, lesson_note, gate_mask
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     market.upper(),
@@ -234,6 +236,7 @@ class SQLiteStore:
                     float(mae_r),
                     loss_category,
                     lesson_note,
+                    int(gate_mask),
                 )
             )
             await conn.commit()
@@ -393,6 +396,17 @@ class SQLiteStore:
             summary_row = await cursor.fetchone()
             total_losses = summary_row["total_losing_trades"] if summary_row else 0
 
+            # Giám sát Thống kê Sống: Wald SPRT & KL-Divergence (Alpha v3.9)
+            r_cursor = await conn.execute("SELECT r_multiple FROM closed_trades ORDER BY exit_time ASC")
+            all_r = [float(row["r_multiple"]) for row in await r_cursor.fetchall()]
+            from src.backtest.statistical_audit import compute_wald_sprt, compute_kl_divergence
+            wald_sprt = compute_wald_sprt(all_r)
+            if len(all_r) >= 20:
+                mid = len(all_r) // 2
+                kl_drift = compute_kl_divergence(all_r[:mid], all_r[mid:])
+            else:
+                kl_drift = {"kl_divergence": 0.0, "drift_status": "INSUFFICIENT_DATA", "is_drifted": False}
+
             if total_losses == 0:
                 return {
                     "total_losing_trades": 0,
@@ -405,6 +419,8 @@ class SQLiteStore:
                     "top_losing_symbols": [],
                     "recent_lessons": [],
                     "recommendations": ["Chưa có dữ liệu lệnh thua nào được ghi nhận."],
+                    "wald_sprt": wald_sprt,
+                    "kl_drift": kl_drift,
                 }
 
             # 2. Phân bổ theo Loss Category
@@ -502,6 +518,8 @@ class SQLiteStore:
                 "top_losing_symbols": top_losing_symbols,
                 "recent_lessons": recent_lessons,
                 "recommendations": recommendations,
+                "wald_sprt": wald_sprt,
+                "kl_drift": kl_drift,
             }
 
     async def get_all_closed_trades_df(self) -> pd.DataFrame:

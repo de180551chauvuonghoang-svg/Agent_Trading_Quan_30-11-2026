@@ -3,6 +3,9 @@
 Hệ sinh thái giao dịch định lượng đa tài sản, chịu lỗi cao (fault-tolerant) với kiến trúc phân tán kết hợp giữa Binance Futures Testnet/Live và MetaTrader 5 (MT5).
 
 > 📘 **Tài liệu chiến lược & kết quả kiểm nghiệm:**
+> - [Báo cáo Kiểm toán Chuẩn Tổ Chức Alpha v3.9 (Statistical Audit DSR/PBO/Monte Carlo & Guards)](docs/backtest_results_v39_institutional.md)
+> - [Biểu đồ Trực quan HTML Kiểm toán Alpha v3.9 (Fan Chart & PBO)](reports/v39_institutional_report.html)
+> - [Trích xuất Công thức Toán học & Hệ thống hóa `tmb_quant` (QM5H v1.0)](docs/knowledge_extracted_for_review.md)
 > - [Báo cáo Kiểm toán Ổn định hóa Alpha v3.8 (Tối ưu rủi ro & Tái cân bằng 50/50: 2022–2026)](docs/backtest_results_v38_stabilization.md)
 > - [Biểu đồ Trực quan HTML Kiểm toán Alpha v3.8](reports/v38_stabilization_report.html)
 > - [Báo cáo Kiểm toán Mở rộng Alpha v3.7 (Nhồi lệnh Vàng đa tầng & Rổ 9 Coin 2022–2026)](docs/backtest_results_v37_expansion.md)
@@ -83,6 +86,13 @@ Hệ sinh thái giao dịch định lượng đa tài sản, chịu lỗi cao (f
   - **Stress Test 1.5x ma sát:** Lợi nhuận ròng vẫn đạt **+$8,260.63 (+55.07%)**, Max Drawdown chỉ nhích nhẹ lên **8.79%**.
   - **Bảo toàn kế toán:** `Discrepancy = $0.000000` (Khớp tuyệt đối 100%).
 
+### 1.9. Kiểm Định Chuẩn Tổ Chức Alpha v3.9 (Statistical Audit & Microstructure Guards)
+- **Kiểm định thống kê chống Overfit (`src/backtest/statistical_audit.py`):**
+  - **CPCV (16 khối, 12,870 tổ hợp):** `PBO = 0.0000` (`< 0.25` -> **PASS**, không bị overfit giữa IS và OOS).
+  - **Circular Block Bootstrap (5,000 quỹ đạo, $b=10$):** MaxDD trung vị `11.63%`, P95 `23.33%`, P99 `30.63%`.
+  - **Gatekeeping So sánh A/B trên Trend Breakout 4H:** Bộ lọc `Volatility Circuit Breaker` (`ATR3/ATR50 > 2.5` / BNS Jump) làm tụt OOS Sharpe (`0.70 -> 0.19`) vì chặn mất các điểm bứt phá xu hướng đầu sóng, nên được **giữ tắt (`False`)** theo quy chuẩn chống lọc quá tay.
+- **Telemetry Giám Sát Sống:** Tích hợp **64-bit `GateRegister`** (`gate_mask`) trên Signal Radar & SQLite, kèm **Wald SPRT ($\Lambda_n$)** và **$D_{\text{KL}}$ Drift Alert** trực tiếp trên Web UI Tab Loss Post-Mortem.
+
 ---
 
 ## 2. Các Module Đã Triển Khai (Paper Trading Đa Thị Trường 24/7)
@@ -158,7 +168,7 @@ SQLITE_DB_PATH=data/trading_bot.db
 DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
 ```
 
-### 3.3. Chạy Toàn Bộ Unit Tests (42 Tests Độc Lập — 100% PASS)
+### 3.3. Chạy Toàn Bộ Unit Tests (49 Tests Độc Lập — 100% PASS)
 
 ```powershell
 .\.venv\Scripts\pytest.exe -v

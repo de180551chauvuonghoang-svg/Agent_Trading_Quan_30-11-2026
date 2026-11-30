@@ -76,6 +76,57 @@ def compute_indicators_from_buffers(
     }
 
 
+def compute_gate_register_64bit(
+    data_ready: bool = True,
+    session_active: bool = True,
+    spread_ok: bool = True,
+    vol_normal: bool = True,
+    margin_ok: bool = True,
+    dd_ok: bool = True,
+    auto_entry_on: bool = True,
+    news_clear: bool = True,
+    adx_passed: bool = False,
+    macro_bias: str = "LONG",
+    is_live_breakout: bool = False,
+    has_open_position: bool = False,
+) -> int:
+    """
+    Mã hóa trạng thái cổng kiểm tra vào thanh ghi bit 64-bit (GateRegister, tài liệu 16):
+    - Bits 0..7: Operational Gates (0xFF = tất cả điều kiện vận hành đạt chuẩn)
+    - Bits 8..11: Regime & HTF Bias
+    - Bits 12..13: Live Breakout Signal (Long/Short)
+    - Bit 17: Active Position
+    """
+    reg = 0
+    if data_ready:
+        reg |= (1 << 0)
+    if session_active:
+        reg |= (1 << 1)
+    if spread_ok:
+        reg |= (1 << 2)
+    if vol_normal:
+        reg |= (1 << 3)
+    if margin_ok:
+        reg |= (1 << 4)
+    if dd_ok:
+        reg |= (1 << 5)
+    if auto_entry_on:
+        reg |= (1 << 6)
+    if news_clear:
+        reg |= (1 << 7)
+    if adx_passed:
+        reg |= (1 << 8)
+    if macro_bias == "LONG":
+        reg |= (1 << 10)
+    else:
+        reg |= (1 << 11)
+    if is_live_breakout:
+        reg |= (1 << 12) if macro_bias == "LONG" else (1 << 13)
+    if has_open_position:
+        reg |= (1 << 17)
+    return reg
+
+
 def evaluate_symbol_readiness(
     symbol: str,
     market: str,
@@ -185,6 +236,21 @@ def evaluate_symbol_readiness(
         status = "LOW_ADX"
         readiness_score = max(10.0, min(45.0, 45.0 - max(0.0, distance_atr) * 10.0))
 
+    gate_mask = compute_gate_register_64bit(
+        data_ready=True,
+        session_active=True,
+        spread_ok=True,
+        vol_normal=True,
+        margin_ok=(crypto_leverage < max_portfolio_leverage) if market == "CRYPTO" else True,
+        dd_ok=True,
+        auto_entry_on=auto_entry_enabled,
+        news_clear=(not is_news_blackout),
+        adx_passed=adx_passed,
+        macro_bias=macro_bias,
+        is_live_breakout=is_live_breakout,
+        has_open_position=has_open_position,
+    )
+
     return {
         "symbol": symbol,
         "market": market,
@@ -205,6 +271,8 @@ def evaluate_symbol_readiness(
         "block_reason": block_reason,
         "readiness_score": int(round(readiness_score)),
         "status": status,
+        "gate_mask": gate_mask,
+        "gate_mask_hex": f"0x{gate_mask:08X}",
     }
 
 

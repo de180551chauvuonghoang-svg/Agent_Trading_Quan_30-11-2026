@@ -84,6 +84,8 @@ class MultiAssetPortfolioBacktester:
         pyramid_atr_sl_mult: float = 2.5,
         chandelier_r_threshold: float = 3.0,
         chandelier_atr_mult: float = 2.0,
+        enable_vol_circuit_breaker: bool = False,
+        enable_microstructure_guards: bool = False,
     ):
         self.strategy_factory = strategy_factory
         self.risk_manager = risk_manager
@@ -98,6 +100,8 @@ class MultiAssetPortfolioBacktester:
         self.pyramid_atr_sl_mult = pyramid_atr_sl_mult
         self.chandelier_r_threshold = chandelier_r_threshold
         self.chandelier_atr_mult = chandelier_atr_mult
+        self.enable_vol_circuit_breaker = enable_vol_circuit_breaker
+        self.enable_microstructure_guards = enable_microstructure_guards
 
     def run(
         self,
@@ -122,8 +126,14 @@ class MultiAssetPortfolioBacktester:
 
         # Reindex toàn bộ dữ liệu theo common_index
         aligned_data: Dict[str, pd.DataFrame] = {}
+        vol_shock_map: Dict[str, pd.Series] = {}
+        if self.enable_vol_circuit_breaker:
+            from src.risk.microstructure_guards import compute_volatility_shock_series
+
         for symbol in prep_data:
             aligned_data[symbol] = prep_data[symbol].reindex(common_index)
+            if self.enable_vol_circuit_breaker:
+                vol_shock_map[symbol] = compute_volatility_shock_series(aligned_data[symbol])
 
         equity = self.initial_capital
         equity_curve: List[Dict[str, Any]] = []
@@ -398,6 +408,9 @@ class MultiAssetPortfolioBacktester:
                     close_p = df_sym["close"].iloc[i]
 
                     if sig in ("BUY", "SELL") and not np.isnan(atr) and atr > 0:
+                        if self.enable_vol_circuit_breaker and vol_shock_map[symbol].iloc[i]:
+                            continue
+
                         assessment = self.risk_manager.evaluate_order(
                             symbol=symbol,
                             side=sig,
@@ -495,14 +508,22 @@ class MultiAssetPortfolioBacktester:
                         if atr_i > 0:
                             if pos["side"] == "BUY":
                                 chan_sl = pos["highest_price"] - self.chandelier_atr_mult * atr_i
-                                pos["stop_loss_price"] = max(pos["stop_loss_price"], chan_sl)
+                                if self.enable_microstructure_guards:
+                                    from src.risk.microstructure_guards import apply_sl_deadband
+                                    pos["stop_loss_price"] = apply_sl_deadband(chan_sl, pos["stop_loss_price"], atr_i, True)
+                                else:
+                                    pos["stop_loss_price"] = max(pos["stop_loss_price"], chan_sl)
                                 if pos.get("pyramid_leg"):
-                                    pos["pyramid_leg"]["stop_loss_price"] = max(pos["pyramid_leg"]["stop_loss_price"], chan_sl)
+                                    pos["pyramid_leg"]["stop_loss_price"] = max(pos["pyramid_leg"]["stop_loss_price"], pos["stop_loss_price"])
                             else:
                                 chan_sl = pos["lowest_price"] + self.chandelier_atr_mult * atr_i
-                                pos["stop_loss_price"] = min(pos["stop_loss_price"], chan_sl)
+                                if self.enable_microstructure_guards:
+                                    from src.risk.microstructure_guards import apply_sl_deadband
+                                    pos["stop_loss_price"] = apply_sl_deadband(chan_sl, pos["stop_loss_price"], atr_i, False)
+                                else:
+                                    pos["stop_loss_price"] = min(pos["stop_loss_price"], chan_sl)
                                 if pos.get("pyramid_leg"):
-                                    pos["pyramid_leg"]["stop_loss_price"] = min(pos["pyramid_leg"]["stop_loss_price"], chan_sl)
+                                    pos["pyramid_leg"]["stop_loss_price"] = min(pos["pyramid_leg"]["stop_loss_price"], pos["stop_loss_price"])
 
             # -------------------------------------------------------------
             # F. LƯU EQUITY CURVE (Mark-to-Market)

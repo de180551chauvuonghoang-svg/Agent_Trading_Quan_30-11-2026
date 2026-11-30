@@ -78,6 +78,10 @@ class Settings(BaseSettings):
     chandelier_r_threshold: float = Field(default=3.0, description="Ngưỡng lợi nhuận +3.0R để kích hoạt Chandelier Trailing")
     chandelier_atr_mult: float = Field(default=2.0, description="Hệ số ATR Trailing Stop (2.0x ATR)")
 
+    # Alpha v3.9 Gatekept Guards (Tắt mặc định do không qua Gatekeeping trên Trend Breakout 4H)
+    enable_vol_circuit_breaker: bool = Field(default=False, description="BNS Jump / ATR3/50 Breaker (REJECTED by Gatekeeping v3.9)")
+    enable_microstructure_guards: bool = Field(default=False, description="Rollover / Dynamic Spread / SL Deadband (REJECTED by Gatekeeping v3.9)")
+
     # MT5 Execution Bridge (Windows Node)
     mt5_bridge_tick_sub_endpoint: str = Field(default="tcp://127.0.0.1:5556", description="ZeroMQ PUB/SUB stream tick")
     mt5_bridge_order_rest_url: str = Field(default="http://127.0.0.1:8000", description="FastAPI REST endpoint gửi lệnh")

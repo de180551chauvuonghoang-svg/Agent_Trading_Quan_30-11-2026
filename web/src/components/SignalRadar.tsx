@@ -30,6 +30,8 @@ export interface SignalRadarItem {
   block_reason?: string | null;
   readiness_score: number;
   status: 'IMMINENT' | 'WATCHLIST' | 'LOW_ADX' | 'IN_POSITION' | 'BLOCKED';
+  gate_mask?: number;
+  gate_mask_hex?: string;
 }
 
 export interface SignalRadarData {
@@ -194,6 +196,14 @@ export const SignalRadar: React.FC<SignalRadarProps> = ({ data, countdownSec }) 
                           >
                             {item.market}
                           </span>
+                          {item.gate_mask_hex && (
+                            <span
+                              title={`64-bit GateRegister: ${item.gate_mask_hex}`}
+                              className="text-[9px] px-1 py-0.5 rounded bg-[#171E2C] text-slate-400 font-mono"
+                            >
+                              {item.gate_mask_hex}
+                            </span>
+                          )}
                         </div>
                         <span
                           className={`text-[10px] px-2 py-0.5 rounded font-bold font-mono ${

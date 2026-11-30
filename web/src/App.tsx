@@ -156,6 +156,18 @@ interface LossPostMortemData {
     lesson_note: string;
   }>;
   recommendations: string[];
+  wald_sprt?: {
+    lambda_n: number;
+    upper_bound: number;
+    lower_bound: number;
+    status: string;
+    n_trades: number;
+  };
+  kl_drift?: {
+    kl_divergence: number;
+    drift_status: string;
+    is_drifted: boolean;
+  };
 }
 
 interface LogEntry {
@@ -1131,6 +1143,63 @@ export default function App() {
                     </span>
                     <p className="text-[11px] text-slate-500 mt-1">Chu kỳ nhận diện tín hiệu sai</p>
                   </div>
+                </div>
+              </div>
+
+              {/* Alpha v3.9 Live Statistical Telemetry (Wald SPRT & KL-Divergence) */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="bg-[#0E131E] border border-[#1E2636] rounded-xl p-4 flex items-center justify-between">
+                  <div>
+                    <div className="text-xs text-slate-400 font-semibold">WALD SPRT (FORWARD EDGE MONITOR)</div>
+                    <div className="mt-1.5 flex items-baseline gap-2.5">
+                      <span className="text-xl font-bold font-mono text-white">
+                        Λ = {postMortem?.wald_sprt ? postMortem.wald_sprt.lambda_n.toFixed(2) : '0.00'}
+                      </span>
+                      <span className="text-[11px] font-mono text-slate-400">
+                        [Ngưỡng: {postMortem?.wald_sprt?.lower_bound ?? -2.25} ➔ +{postMortem?.wald_sprt?.upper_bound ?? 2.89}]
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Đo trên {postMortem?.wald_sprt?.n_trades || 0} lệnh đóng (α=0.05, β=0.10)
+                    </p>
+                  </div>
+                  <span
+                    className={`text-xs px-2.5 py-1 rounded font-mono font-bold ${
+                      postMortem?.wald_sprt?.status === 'EDGE_CONFIRMED'
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                        : postMortem?.wald_sprt?.status === 'STOP_DRIFT_ALERT'
+                        ? 'bg-red-500/20 text-red-300 border border-red-500/40'
+                        : 'bg-blue-500/15 text-blue-300 border border-blue-500/30'
+                    }`}
+                  >
+                    {postMortem?.wald_sprt?.status || 'OBSERVING'}
+                  </span>
+                </div>
+
+                <div className="bg-[#0E131E] border border-[#1E2636] rounded-xl p-4 flex items-center justify-between">
+                  <div>
+                    <div className="text-xs text-slate-400 font-semibold">D_KL DISTRIBUTION DRIFT ALERT</div>
+                    <div className="mt-1.5 flex items-baseline gap-2.5">
+                      <span className="text-xl font-bold font-mono text-white">
+                        D_KL = {postMortem?.kl_drift ? postMortem.kl_drift.kl_divergence.toFixed(4) : '0.0000'}
+                      </span>
+                      <span className="text-[11px] font-mono text-slate-400">[Ngưỡng cảnh báo: 0.30]</span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      So sánh phân phối R-multiple hiện tại với giai đoạn trước
+                    </p>
+                  </div>
+                  <span
+                    className={`text-xs px-2.5 py-1 rounded font-mono font-bold ${
+                      postMortem?.kl_drift?.drift_status === 'HIGH_DRIFT'
+                        ? 'bg-red-500/20 text-red-300 border border-red-500/40'
+                        : postMortem?.kl_drift?.drift_status === 'MODERATE_DRIFT'
+                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                        : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                    }`}
+                  >
+                    {postMortem?.kl_drift?.drift_status || 'STABLE'}
+                  </span>
                 </div>
               </div>
 

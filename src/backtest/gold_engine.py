@@ -91,6 +91,8 @@ class GoldBacktestEngine:
         pyramid2_atr_sl_mult: float = 2.0,
         chandelier_r_threshold: float = 3.0,
         chandelier_atr_mult: float = 2.0,
+        enable_vol_circuit_breaker: bool = False,
+        enable_microstructure_guards: bool = False,
     ):
         self.initial_capital = initial_capital
         self.contract_size = contract_size
@@ -114,6 +116,8 @@ class GoldBacktestEngine:
         self.pyramid2_atr_sl_mult = pyramid2_atr_sl_mult
         self.chandelier_r_threshold = chandelier_r_threshold
         self.chandelier_atr_mult = chandelier_atr_mult
+        self.enable_vol_circuit_breaker = enable_vol_circuit_breaker
+        self.enable_microstructure_guards = enable_microstructure_guards
 
     def calculate_lot_size(
         self,
@@ -163,6 +167,10 @@ class GoldBacktestEngine:
         equity_records = []
 
         current_equity = self.initial_capital
+        vol_shock_series = None
+        if self.enable_vol_circuit_breaker:
+            from src.risk.microstructure_guards import compute_volatility_shock_series
+            vol_shock_series = compute_volatility_shock_series(data)
 
         # Trạng thái vị thế đang mở
         open_pos: Optional[Dict[str, Any]] = None
@@ -484,7 +492,21 @@ class GoldBacktestEngine:
                         open_pos["pyramid_leg"] = open_pos["pyramid_legs"][0]
 
                     # 3.3. XỬ LÝ VÀO LỆNH GỐC MỚI (ENTRY SIGNAL)
+                    allow_new_entry = True
                     if open_pos is None and sig in ("BUY", "SELL"):
+                        if self.enable_vol_circuit_breaker and vol_shock_series is not None and vol_shock_series.iloc[i - 1]:
+                            allow_new_entry = False
+
+                        if allow_new_entry and self.enable_microstructure_guards:
+                            from src.risk.microstructure_guards import is_rollover_window
+                            if is_rollover_window(ts):
+                                allow_new_entry = False
+                            else:
+                                _sp_check = self.get_effective_spread(row, ts)
+                                if atr_val > 0 and _sp_check > 0.08 * atr_val:
+                                    allow_new_entry = False
+
+                    if open_pos is None and sig in ("BUY", "SELL") and allow_new_entry:
                         spread_usd = self.get_effective_spread(row, ts)
                         slippage = self.slippage_usd
 
@@ -634,14 +656,22 @@ class GoldBacktestEngine:
                         if atr_now > 0:
                             if open_pos["side"] == "BUY":
                                 chan_sl = open_pos["highest_price"] - self.chandelier_atr_mult * atr_now
-                                open_pos["stop_loss"] = max(open_pos["stop_loss"], chan_sl)
+                                if self.enable_microstructure_guards:
+                                    from src.risk.microstructure_guards import apply_sl_deadband
+                                    open_pos["stop_loss"] = apply_sl_deadband(chan_sl, open_pos["stop_loss"], atr_now, True)
+                                else:
+                                    open_pos["stop_loss"] = max(open_pos["stop_loss"], chan_sl)
                                 for leg in open_pos.get("pyramid_legs", []):
-                                    leg["stop_loss"] = max(leg["stop_loss"], chan_sl)
+                                    leg["stop_loss"] = max(leg["stop_loss"], open_pos["stop_loss"])
                             else:
                                 chan_sl = open_pos["lowest_price"] + self.chandelier_atr_mult * atr_now
-                                open_pos["stop_loss"] = min(open_pos["stop_loss"], chan_sl)
+                                if self.enable_microstructure_guards:
+                                    from src.risk.microstructure_guards import apply_sl_deadband
+                                    open_pos["stop_loss"] = apply_sl_deadband(chan_sl, open_pos["stop_loss"], atr_now, False)
+                                else:
+                                    open_pos["stop_loss"] = min(open_pos["stop_loss"], chan_sl)
                                 for leg in open_pos.get("pyramid_legs", []):
-                                    leg["stop_loss"] = min(leg["stop_loss"], chan_sl)
+                                    leg["stop_loss"] = min(leg["stop_loss"], open_pos["stop_loss"])
 
             # 5. GHI NHẬN EQUITY TẠI CUỐI NẾN (MARK-TO-MARKET)
             unrealized_pnl = 0.0
