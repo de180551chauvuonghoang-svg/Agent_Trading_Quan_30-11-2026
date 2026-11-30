@@ -55,6 +55,22 @@ class HardNewsFilter:
         self._redis = redis_client
         self._in_memory_cache: List[ForexFactoryEvent] = []
 
+    @property
+    def _events(self) -> List[ForexFactoryEvent]:
+        return self._in_memory_cache
+
+    @property
+    def redis_client(self) -> Optional[aioredis.Redis]:
+        return self._redis
+
+    @redis_client.setter
+    def redis_client(self, client: Optional[aioredis.Redis]):
+        self._redis = client
+
+    async def get_economic_calendar(self) -> List[ForexFactoryEvent]:
+        """Tải và lưu cache toàn bộ sự kiện lịch kinh tế."""
+        return await self.fetch_and_cache_events()
+
     async def _get_redis(self) -> Optional[aioredis.Redis]:
         if self._redis is not None:
             return self._redis

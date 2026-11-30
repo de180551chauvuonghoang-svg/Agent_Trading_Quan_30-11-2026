@@ -113,6 +113,19 @@ class BinanceFuturesExecutor:
         async with httpx.AsyncClient() as async_client:
             return await _call(async_client)
 
+    async def get_account_info(self, client: Optional[httpx.AsyncClient] = None) -> Dict[str, float]:
+        """Alias cho get_account_balance tương thích với các orchestrator."""
+        bal = await self.get_account_balance(client=client)
+        return {
+            "total_wallet_balance": bal["equity"],
+            "equity": bal["equity"],
+            "available_balance": bal["available_balance"],
+        }
+
+    async def close(self):
+        """Đóng an toàn session kết nối."""
+        pass
+
     async def get_open_positions(self, client: Optional[httpx.AsyncClient] = None) -> List[Dict[str, Any]]:
         """Lấy danh sách các vị thế đang thực sự mở trên Binance (positionAmt != 0)."""
         url = f"{self.base_url}/fapi/v2/positionRisk"

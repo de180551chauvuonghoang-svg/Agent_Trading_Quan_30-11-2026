@@ -151,16 +151,16 @@ async def get_overview():
     if orch and hasattr(orch, "news_filter"):
         try:
             now_utc = datetime.now(timezone.utc)
-            is_blackout, active_ev = orch.news_filter.is_news_blackout(now_utc)
+            is_blackout = await orch.news_filter.is_news_blackout(now_utc)
             # Lấy các sự kiện hôm nay và ngày mai
             for ev in orch.news_filter._events:
-                if ev.datetime_utc >= now_utc - timedelta(hours=1):
+                if ev.date >= now_utc - timedelta(hours=1):
                     upcoming_events.append({
                         "title": ev.title,
                         "country": ev.country,
-                        "date_str": ev.date_str,
+                        "date_str": ev.date.strftime("%Y-%m-%d %H:%M UTC"),
                         "impact": ev.impact,
-                        "time_utc": ev.datetime_utc.isoformat(),
+                        "time_utc": ev.date.isoformat(),
                     })
             upcoming_events = upcoming_events[:8]
         except Exception as e:

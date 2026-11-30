@@ -301,7 +301,8 @@ class PaperTradingOrchestrator:
             target_side = "BUY" if signal_val == SignalType.BUY.value else "SELL"
 
             # Kiểm tra Hard News Filter (Chặn lệnh trước tin đỏ USD)
-            is_blackout, active_event = self.news_filter.is_news_blackout(datetime.now(timezone.utc))
+            is_blackout = await self.news_filter.is_news_blackout(datetime.now(timezone.utc))
+            active_event = await self.news_filter.get_active_blackout_event(datetime.now(timezone.utc)) if is_blackout else None
             if is_blackout and active_event:
                 logger.warning(f"[{symbol}] Tín hiệu {target_side} bị chặn bởi HARD NEWS FILTER ({active_event.title})")
                 await self.alert_bot.discord.notify_news_blackout(
@@ -467,7 +468,8 @@ class PaperTradingOrchestrator:
         # Vào lệnh mới Vàng
         if current_pos is None and sig in ("BUY", "SELL"):
             # Kiểm tra Hard News Filter (Chặn lệnh trước tin đỏ USD)
-            is_blackout, active_event = self.news_filter.is_news_blackout(datetime.now(timezone.utc))
+            is_blackout = await self.news_filter.is_news_blackout(datetime.now(timezone.utc))
+            active_event = await self.news_filter.get_active_blackout_event(datetime.now(timezone.utc)) if is_blackout else None
             if is_blackout and active_event:
                 logger.warning(f"[GOLD XAUUSD] Tín hiệu {sig} bị chặn bởi HARD NEWS FILTER ({active_event.title})")
                 await self.alert_bot.discord.notify_news_blackout(
