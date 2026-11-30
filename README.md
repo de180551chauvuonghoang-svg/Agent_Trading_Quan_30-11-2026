@@ -4,7 +4,8 @@ Hệ sinh thái giao dịch định lượng đa tài sản, chịu lỗi cao (f
 
 > 📘 **Tài liệu chiến lược & kết quả kiểm nghiệm:**
 > - [Kế hoạch kiến trúc hệ thống](docs/quant_trading_agent_plan.md)
-> - [Báo cáo so sánh Alpha v3.0 (1H) vs Alpha v3.5 (4H Multi-Asset)](docs/compare_v3_vs_v35.md)
+> - [Báo cáo so sánh Crypto Alpha v3.0 (1H) vs Alpha v3.5 (4H Multi-Asset)](docs/compare_v3_vs_v35.md)
+> - [Báo cáo nghiên cứu định lượng & Backtest Vàng XAU/USD (IS/OOS)](docs/backtest_results_gold.md)
 
 ---
 
