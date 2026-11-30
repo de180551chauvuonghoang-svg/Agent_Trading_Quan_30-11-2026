@@ -7,6 +7,7 @@ Hệ sinh thái giao dịch định lượng đa tài sản, chịu lỗi cao (f
 > - [Báo cáo Kiểm toán Hợp nhất Toàn hệ thống (Crypto + Vàng MT5: 2022–2026)](docs/full_system_backtest_audit.md)
 > - [Báo cáo so sánh Crypto Alpha v3.0 (1H) vs Alpha v3.5 (4H Multi-Asset)](docs/compare_v3_vs_v35.md)
 > - [Báo cáo nghiên cứu định lượng & Backtest Vàng XAU/USD (IS/OOS)](docs/backtest_results_gold.md)
+> - [Báo cáo nghiên cứu Alpha v4.0 (15m Mean-Reversion Scalping Vàng)](docs/backtest_results_gold_scalp_v4.md)
 
 ---
 
@@ -26,12 +27,17 @@ Hệ sinh thái giao dịch định lượng đa tài sản, chịu lỗi cao (f
   - **Max Portfolio Leverage:** Tổng Notional `<= 2.5x Equity`.
   - **Daily Circuit Breaker:** Tự động khóa mở lệnh 24h khi chạm ngưỡng lỗ `4.0%` trong ngày.
 
-### 1.2. Thị trường Vàng CFD (MetaTrader 5) — Gold Option A
+### 1.2. Thị trường Vàng CFD (MetaTrader 5) — Gold Option A (Chính thức)
 - **Symbol:** `XAUUSD` (Contract Size = 100 oz / Lot).
 - **Khung thời gian:** `4H` (Donchian 20/10 + Macro Daily EMA 200 + ADX 20 + ATR SL 3.0x).
 - **Vốn thực nghiệm:** `$5,000.00` (khớp với tài khoản demo MT5).
 - **Rủi ro mỗi lệnh:** Cố định `0.75% Equity` với bước nhảy lot `0.01` lot.
 - **Bảo vệ rủi ro:** Gắn `request.sl` trực tiếp trên lệnh tại sàn, kèm magic number `202604` và comment định danh chu kỳ nến để chống gửi đúp lệnh (Idempotency).
+- **Hiệu quả kiểm nghiệm:** Lợi nhuận toàn kỳ **+24.99%**, Sharpe **0.90**, Max Drawdown **16.46%**, Profit Factor **1.68**.
+
+### 1.3. Nghiên Cứu Alpha v4.0 (15m Mean-Reversion Scalping Vàng)
+- **Thiết kế:** Bollinger Bands (20, 2.2) + RSI(14) + Bộ lọc 4H ADX < 25 + Time-Stop 3h + Né Swap 20:45 UTC trên 100,000 nến 15m MT5.
+- **Kết luận định lượng:** Bị **BÁC BỎ (REJECT)** khỏi hệ sinh thái live do ma sát Bid-Ask Spread tích lũy ($1,624.75 qua 988 lệnh) và đặc tính bùng nổ xu hướng (fat-tail breakout) của Vàng CFD. Hệ thống giữ vững 100% chiến lược lõi 4H Option A. (Xem chi tiết tại [Báo cáo Alpha v4.0](docs/backtest_results_gold_scalp_v4.md)).
 
 ---
 
