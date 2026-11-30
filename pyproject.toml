@@ -25,6 +25,9 @@ dependencies = [
     "numpy>=1.26.4",
     "pyzmq>=25.1.2",
     "python-telegram-bot>=20.8",
+    "fastapi>=0.110.0",
+    "uvicorn>=0.28.0",
+    "aiosqlite>=0.20.0",
 ]
 
 [project.optional-dependencies]

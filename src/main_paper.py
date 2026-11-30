@@ -27,6 +27,7 @@ from src.strategies.gold_strategy import (
     GoldStrategyConfig,
     GoldStrategyType,
 )
+from src.database.sqlite_store import sqlite_store
 
 class PaperTradingOrchestrator:
     """
@@ -131,7 +132,16 @@ class PaperTradingOrchestrator:
         except Exception as e:
             logger.warning(f"Không thể kết nối Redis, chạy chế độ fallback in-memory: {e}")
 
-        # 2. Nạp trước lịch tin tức ForexFactory
+        # 2. Khởi tạo SQLite Store (WAL Mode) & Liên kết Web API Orchestrator
+        try:
+            await sqlite_store.initialize()
+            import src.api.server as api_server
+            api_server.orchestrator_instance = self
+            logger.info("Khởi tạo SQLite Store và liên kết Web API Control Center thành công.")
+        except Exception as e:
+            logger.warning(f"Lỗi khởi tạo SQLite Store / Web API: {e}")
+
+        # 3. Nạp trước lịch tin tức ForexFactory
         try:
             await self.news_filter.get_economic_calendar()
             logger.info("Đã nạp lịch kinh tế ForexFactory thành công.")
@@ -232,7 +242,28 @@ class PaperTradingOrchestrator:
                         pnl=pnl,
                         reason=exit_reason,
                     )
-                    self.crypto_tracking_states.pop(symbol, None)
+                    tracking_st = self.crypto_tracking_states.pop(symbol, {})
+                    init_sl = float(tracking_st.get("initial_sl", current_pos.get("stop_loss_price", entry_p * 0.97)))
+                    init_r = abs(entry_p - init_sl)
+                    r_m = (current_close - entry_p) / init_r if pos_side == "BUY" else (entry_p - current_close) / init_r if init_r > 0 else 0.0
+
+                    await sqlite_store.record_closed_trade(
+                        market="CRYPTO",
+                        symbol=symbol,
+                        side=pos_side,
+                        entry_time=tracking_st.get("entry_time", bar_close_time),
+                        exit_time=bar_close_time,
+                        entry_price=entry_p,
+                        exit_price=current_close,
+                        size=units,
+                        gross_pnl=pnl,
+                        fee_or_spread=entry_p * units * 0.0005 * 2,
+                        funding_or_swap=0.0,
+                        net_pnl=pnl,
+                        r_multiple=round(r_m, 2),
+                        is_pyramid=bool(tracking_st.get("is_pyramided", False)),
+                        exit_reason=exit_reason,
+                    )
                     await self.crypto_reconciler.reconcile()
                     return
             else:
@@ -379,6 +410,27 @@ class PaperTradingOrchestrator:
                         exit_price=current_close,
                         pnl=pnl,
                         reason=exit_reason,
+                    )
+                    init_sl = float(tracking_st.get("initial_sl", current_pos.get("sl", entry_p - atr_val * 3.0)))
+                    init_r = abs(entry_p - init_sl)
+                    r_m = (current_close - entry_p) / init_r if pos_side == "BUY" else (entry_p - current_close) / init_r if init_r > 0 else 0.0
+
+                    await sqlite_store.record_closed_trade(
+                        market="GOLD",
+                        symbol="XAUUSD",
+                        side=pos_side,
+                        entry_time=tracking_st.get("entry_time", closed_ts),
+                        exit_time=closed_ts,
+                        entry_price=entry_p,
+                        exit_price=current_close,
+                        size=float(current_pos.get("volume", 0.01)),
+                        gross_pnl=pnl,
+                        fee_or_spread=0.25 * float(current_pos.get("volume", 0.01)) * 100.0,
+                        funding_or_swap=0.0,
+                        net_pnl=pnl,
+                        r_multiple=round(r_m, 2),
+                        is_pyramid=bool(tracking_st.get("is_pyramided", False)),
+                        exit_reason=exit_reason,
                     )
                     await self.gold_reconciler.reconcile()
                     return
@@ -550,6 +602,61 @@ class PaperTradingOrchestrator:
             except Exception as e:
                 logger.error(f"Lỗi gửi báo cáo Daily Summary: {e}")
 
+    async def _take_equity_snapshot(self) -> None:
+        """Ghi nhận snapshot vốn hợp nhất vào SQLite."""
+        try:
+            crypto_eq = 0.0
+            crypto_u_pnl = 0.0
+            pos_cnt = 0
+
+            if self.enable_crypto and hasattr(self, "crypto_executor"):
+                try:
+                    c_bal = await self.crypto_executor.get_account_balance()
+                    crypto_eq = c_bal.get("equity", 10000.0)
+                    c_pos = await self.crypto_executor.get_open_positions()
+                    crypto_u_pnl = sum(p.get("unrealized_profit", 0.0) for p in c_pos)
+                    pos_cnt += len(c_pos)
+                except Exception:
+                    pass
+
+            gold_eq = 0.0
+            gold_u_pnl = 0.0
+            if self.enable_gold and hasattr(self, "gold_executor"):
+                try:
+                    g_acc = self.gold_executor.get_account_info()
+                    gold_eq = g_acc.get("equity", 5000.0)
+                    g_bal = g_acc.get("balance", 5000.0)
+                    gold_u_pnl = gold_eq - g_bal
+                    g_pos = self.gold_executor.get_open_positions()
+                    pos_cnt += len(g_pos)
+                except Exception:
+                    pass
+
+            total_eq = crypto_eq + gold_eq
+            total_u_pnl = crypto_u_pnl + gold_u_pnl
+
+            await sqlite_store.record_equity_snapshot(
+                total_equity=total_eq,
+                crypto_equity=crypto_eq,
+                gold_equity=gold_eq,
+                unrealized_pnl=total_u_pnl,
+                open_positions_count=pos_cnt,
+            )
+        except Exception as e:
+            logger.warning(f"Lỗi ghi nhận snapshot vốn vào SQLite: {e}")
+
+    async def _periodic_equity_snapshot_loop(self):
+        """Ghi nhận snapshot đường cong vốn định kỳ mỗi 15 phút (900 giây)."""
+        while self._running:
+            try:
+                await self._take_equity_snapshot()
+                await asyncio.sleep(900.0)  # 15 phút
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Lỗi trong vòng lặp snapshot vốn định kỳ: {e}")
+                await asyncio.sleep(60.0)
+
     async def start(self):
         """Khởi động toàn bộ luồng đa thị trường."""
         self._running = True
@@ -560,7 +667,27 @@ class PaperTradingOrchestrator:
             asyncio.create_task(self._periodic_news_refresh_loop()),
             asyncio.create_task(self._kill_switch_watcher_loop()),
             asyncio.create_task(self._daily_summary_loop()),
+            asyncio.create_task(self._periodic_equity_snapshot_loop()),
         ]
+
+        # Khởi động Web UI Control Center Server (nếu được kích hoạt)
+        if getattr(settings, "enable_web_ui", True):
+            try:
+                import uvicorn
+                from src.api.server import app as api_app
+                config = uvicorn.Config(
+                    app=api_app,
+                    host="0.0.0.0",
+                    port=settings.web_ui_port,
+                    log_level="warning",
+                    access_log=False,
+                )
+                web_server = uvicorn.Server(config)
+                web_task = asyncio.create_task(web_server.serve())
+                self._background_tasks.append(web_task)
+                logger.info(f"🚀 [CONTROL CENTER] Web UI đã khởi động tại: http://localhost:{settings.web_ui_port}")
+            except Exception as e:
+                logger.critical(f"⚠️ Không thể khởi động Web UI: {e}. Bot tiếp tục giao dịch bình thường!")
 
         logger.info("Tất cả tác vụ ngầm đã khởi động. Bắt đầu lắng nghe dữ liệu thị trường...")
         tasks = []

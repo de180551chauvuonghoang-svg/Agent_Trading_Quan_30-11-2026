@@ -102,4 +102,10 @@ class Settings(BaseSettings):
     telegram_bot_token: Optional[str] = Field(default=None)
     telegram_chat_id: Optional[str] = Field(default=None)
 
+    # Web UI / Control Center & SQLite Store
+    enable_web_ui: bool = Field(default=True, description="Kích hoạt Web UI Control Center")
+    web_ui_port: int = Field(default=8000, description="Cổng dịch vụ Web UI / API")
+    dashboard_pin: str = Field(default="1234", description="Mã PIN bảo mật điều khiển Trading Desk")
+    sqlite_db_path: str = Field(default="data/trading_bot.db", description="Đường dẫn file SQLite Database")
+
 settings = Settings()

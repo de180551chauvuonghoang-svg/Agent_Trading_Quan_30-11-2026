@@ -79,6 +79,15 @@ Hệ sinh thái giao dịch định lượng đa tài sản, chịu lỗi cao (f
 6. **Alert Bot Đa Kênh (`src/notifications/alert_bot.py`):**
    - Báo cáo thời gian thực qua Discord Webhook & Telegram Bot.
 
+7. **Cơ Sở Dữ Liệu SQLite WAL Mode (`src/database/sqlite_store.py`):**
+   - Lưu trữ cục bộ tại `data/trading_bot.db` với cấu hình chống khóa file đồng thời (`PRAGMA journal_mode=WAL;`, `PRAGMA synchronous=NORMAL;`, `timeout=30.0`).
+   - 3 bảng chuẩn hóa: `closed_trades` (lịch sử lệnh, PnL, R-multiple, Pyramid), `equity_snapshots` (đường cong vốn 15 phút/lần), và `system_events` (sự kiện Breakeven, Pyramid, Chandelier, Kill-Switch).
+8. **Web UI / UX Control Center (`src/api/server.py` & `web/`):**
+   - **Giao diện Trading Desk Dark Mode:** `#0B0E14` (nền), `#131822` (thẻ), `#1E2636` (viền) xây dựng bằng React 18, TypeScript, Tailwind CSS, Recharts và Lucide Icons.
+   - **Backend FastAPI + WebSocket:** Tích hợp trực tiếp vào `src/main_paper.py`, phục vụ REST API và stream dữ liệu 2 giây/lần qua WebSocket `/ws/live`.
+   - **Bảo mật:** Mọi lệnh điều khiển nhạy cảm (Đóng lệnh, Bật/tắt Auto-Entry, Kill-Switch) yêu cầu mã PIN qua header `X-Dashboard-Pin` (mặc định: `1234`).
+   - **Khởi động 1-Click:** Tệp `start_dashboard.bat` tự động khởi chạy đồng bộ toàn bộ Bot + SQLite + Backend + Frontend tại `http://localhost:8000`.
+
 ---
 
 ## 3. Cài Đặt & Khởi Chạy
@@ -109,18 +118,38 @@ MT5_PASSWORD=DbOk-0Jk
 MT5_SERVER=MetaQuotes-Demo
 MT5_PATH=C:/Program Files/MetaTrader 5/terminal64.exe
 
+# Web UI Dashboard & PIN
+ENABLE_WEB_UI=true
+WEB_UI_PORT=8000
+DASHBOARD_PIN=1234
+SQLITE_DB_PATH=data/trading_bot.db
+
 # Discord Webhook
 DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
 ```
 
-### 3.3. Chạy Toàn Bộ Unit Tests
+### 3.3. Chạy Toàn Bộ Unit Tests (34 Tests Độc Lập)
 
 ```powershell
 .\.venv\Scripts\pytest.exe -v
 ```
 
-### 3.4. Khởi chạy Hệ Thống Song Song 24/7
+### 3.4. Khởi Chạy Dashboard 1-Click (Bot + SQLite + Web UI)
 
+Cách 1: Nhấp đúp chuột hoặc chạy file script Windows:
 ```powershell
-.\.venv\Scripts\python.exe src/main_paper.py
+.\start_dashboard.bat
 ```
+*(Hệ thống sẽ tự động mở trình duyệt tại `http://localhost:8000`)*
+
+Cách 2: Khởi chạy trực tiếp từ dòng lệnh Python:
+```powershell
+.\.venv\Scripts\python.exe -m src.main_paper
+```
+
+Cách 3: Chạy chế độ phát triển Frontend (Hot-Reload HMR):
+```powershell
+cd web
+npm run dev
+```
+*(Chạy song song FastAPI backend tại port 8000 và Vite dev server tại `http://localhost:5173` qua `concurrently`)*
