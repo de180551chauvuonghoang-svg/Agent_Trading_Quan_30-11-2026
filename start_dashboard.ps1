@@ -1,7 +1,7 @@
-# Quant Trading Desk Control Center (Alpha v3.6) Startup Script for PowerShell
+# Quant Trading Desk Control Center (Alpha v3.7) Startup Script for PowerShell
 Write-Host "=====================================================================" -ForegroundColor Cyan
-Write-Host "          QUANT TRADING DESK CONTROL CENTER (ALPHA v3.6)" -ForegroundColor Cyan
-Write-Host "     Dual-Market: Binance Futures 5-Coin + MT5 XAUUSD Portfolio" -ForegroundColor Cyan
+Write-Host "          QUANT TRADING DESK CONTROL CENTER (ALPHA v3.7)" -ForegroundColor Cyan
+Write-Host "     Dual-Market: Binance Futures 9-Coin + MT5 XAUUSD Portfolio" -ForegroundColor Cyan
 Write-Host "=====================================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -25,7 +25,7 @@ if (-not (Test-Path $distIndex)) {
 Write-Host ""
 Write-Host "[1/3] Khoi tao co so du lieu SQLite WAL Mode: data/trading_bot.db" -ForegroundColor Green
 Write-Host "[2/3] Khoi dong FastAPI Backend va WebSocket Stream tai Port 8000" -ForegroundColor Green
-Write-Host "[3/3] Khoi dong Paper Trading 24/7: Alpha v3.6 Dual-Market" -ForegroundColor Green
+Write-Host "[3/3] Khoi dong Paper Trading 24/7: Alpha v3.7 Dual-Market" -ForegroundColor Green
 Write-Host ""
 Write-Host "=====================================================================" -ForegroundColor Cyan
 Write-Host "  Giao dien Dashboard Trading Desk: http://localhost:8000" -ForegroundColor White

@@ -353,12 +353,14 @@ class MT5Executor:
         current_sl: float,
         symbol: Optional[str] = None,
         base_comment: Optional[str] = None,
+        tier: int = 1,
+        size_mult: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
-        Mở thêm vị thế nhồi 50% khối lượng (Pyramiding) cho MT5:
-        - Volume = 50% volume lệnh gốc (làm tròn theo step).
-        - Stop Loss đặt cùng mức với SL hiện tại của lệnh gốc.
-        - Comment gắn hậu tố _PYR để đảm bảo Idempotency & Reconciliation.
+        Mở thêm vị thế nhồi theo tầng (Pyramiding) cho MT5 (Alpha v3.7):
+        - Tier 1: 50% volume lệnh gốc (hậu tố _PYR1).
+        - Tier 2: 25% volume lệnh gốc (hậu tố _PYR2).
+        - Stop Loss đặt theo quy tắc an toàn hoặc cùng mức SL hiện tại.
         """
         self.connect()
         sym = symbol.upper() if symbol else self.symbol
@@ -367,17 +369,19 @@ class MT5Executor:
         vol_max = info.volume_max if info else 100.0
         vol_step = info.volume_step if info else 0.01
 
-        raw_pyr_vol = base_volume * settings.pyramid_size_mult
+        mult = size_mult or (settings.pyramid_size_mult if tier == 1 else settings.gold_pyramid2_size_mult)
+        raw_pyr_vol = base_volume * mult
         steps = int(raw_pyr_vol / vol_step)
         pyr_volume = float(min(max(round(steps * vol_step, 2), vol_min), vol_max))
 
-        pyr_comment = f"{base_comment or f'T{base_ticket}'}_PYR"[:31]
+        pyr_suffix = f"_PYR{tier}"
+        pyr_comment = f"{base_comment or f'T{base_ticket}'}{pyr_suffix}"[:31]
 
         # Kiểm tra nếu lệnh pyramid này đã mở rồi
         existing_pos = self.get_open_positions()
         for p in existing_pos:
             if p.get("comment") == pyr_comment:
-                logger.info(f"[MT5 PYRAMID] Vị thế nhồi {pyr_comment} đã tồn tại. Bỏ qua mở đúp.")
+                logger.info(f"[MT5 PYRAMID T{tier}] Vị thế nhồi {pyr_comment} đã tồn tại. Bỏ qua mở đúp.")
                 return {"success": True, "ticket": p["ticket"], "message": "Already opened (Idempotent)"}
 
         tick = mt5.symbol_info_tick(sym)
@@ -403,10 +407,10 @@ class MT5Executor:
             "type_filling": filling_mode,
         }
 
-        logger.info(f"🚀 [MT5 PYRAMID] Gửi lệnh nhồi 50% ({pyr_volume} Lots) {sym} {side} tại ${price:,.2f} [Comment: {pyr_comment}]...")
+        logger.info(f"🚀 [MT5 PYRAMID T{tier}] Gửi lệnh nhồi {int(mult*100)}% ({pyr_volume} Lots) {sym} {side} tại ${price:,.2f} [Comment: {pyr_comment}]...")
         res = mt5.order_send(request)
         if res and res.retcode == mt5.TRADE_RETCODE_DONE:
-            logger.info(f"✅ [MT5 PYRAMID] Khớp lệnh nhồi thành công! Ticket: {res.order}, Lots: {res.volume}, Price: ${res.price:,.2f}")
+            logger.info(f"✅ [MT5 PYRAMID T{tier}] Khớp lệnh nhồi thành công! Ticket: {res.order}, Lots: {res.volume}, Price: ${res.price:,.2f}")
             return {
                 "success": True,
                 "ticket": res.order,
@@ -414,10 +418,11 @@ class MT5Executor:
                 "price": res.price,
                 "sl": current_sl,
                 "comment": pyr_comment,
+                "tier": tier,
             }
         else:
             err_msg = res.comment if res else str(mt5.last_error())
-            logger.error(f"[MT5 PYRAMID] Lỗi gửi lệnh nhồi: {err_msg}")
+            logger.error(f"[MT5 PYRAMID T{tier}] Lỗi gửi lệnh nhồi: {err_msg}")
             return {"success": False, "error": err_msg}
 
     async def manage_position_v36(
@@ -489,7 +494,7 @@ class MT5Executor:
                         "r_multiple": current_r,
                     })
 
-        # Bước 2: Pyramiding (+1.5R & new extreme close & chưa nhồi)
+        # Bước 2: Pyramiding Tầng 1 (+1.5R & new extreme close & chưa nhồi Tầng 1)
         if (
             current_r >= settings.pyramid_r_threshold
             and not tracking_state.get("is_pyramided", False)
@@ -497,7 +502,7 @@ class MT5Executor:
         ):
             base_vol = float(position_dict.get("volume", 0.01))
             cur_sl_for_pyr = tracking_state.get("current_sl", current_sl)
-            logger.info(f"🚀 [MT5 PYRAMID] Ticket {ticket} ({sym} {side}) đạt {current_r:.2f}R + Phá đỉnh/đáy mới -> Kích hoạt lệnh nhồi 50%")
+            logger.info(f"🚀 [MT5 PYRAMID T1] Ticket {ticket} ({sym} {side}) đạt {current_r:.2f}R + Phá đỉnh/đáy mới -> Kích hoạt lệnh nhồi Tầng 1 (50%)")
             pyr_res = await self.open_pyramid_order(
                 base_ticket=ticket,
                 side=side,
@@ -505,19 +510,69 @@ class MT5Executor:
                 current_sl=cur_sl_for_pyr,
                 symbol=sym,
                 base_comment=position_dict.get("comment"),
+                tier=1,
             )
             if pyr_res.get("success"):
                 tracking_state["is_pyramided"] = True
                 tracking_state["pyramid_ticket"] = pyr_res.get("ticket")
+                tracking_state["pyramid_ticket_1"] = pyr_res.get("ticket")
                 actions.append({
-                    "action": "PYRAMID",
+                    "action": "PYRAMID_T1",
                     "symbol": sym,
                     "ticket": pyr_res.get("ticket"),
                     "volume": pyr_res.get("volume"),
                     "price": pyr_res.get("price"),
+                    "tier": 1,
                 })
 
-        # Bước 3: Chandelier Trailing Stop (+3.0R)
+        # Bước 2.5: Pyramiding Tầng 2 (+2.5R & new extreme close & đã nhồi T1 & chưa nhồi T2)
+        if (
+            settings.gold_max_pyramids >= 2
+            and current_r >= settings.gold_pyramid2_r_threshold
+            and tracking_state.get("is_pyramided", False)
+            and not tracking_state.get("is_pyramided_t2", False)
+            and is_new_extreme_close
+        ):
+            # Dời SL của Tầng 1 về BE của Tầng 1
+            pyr1_ticket = tracking_state.get("pyramid_ticket_1")
+            if pyr1_ticket and not tracking_state.get("is_be_moved_pyr1", False):
+                open_pos_list = self.get_open_positions()
+                pyr1_pos = next((p for p in open_pos_list if p.get("ticket") == pyr1_ticket), None)
+                if pyr1_pos:
+                    info = mt5.symbol_info(sym)
+                    point = info.point if info else 0.01
+                    spread_buf = (info.spread * point) if info else (0.25 if "XAU" in sym else 0.0)
+                    pyr1_entry = float(pyr1_pos.get("price_open", current_price))
+                    pyr1_be = pyr1_entry + spread_buf if side == "BUY" else pyr1_entry - spread_buf
+                    self.modify_position_sl(pyr1_ticket, pyr1_be, sym)
+                    tracking_state["is_be_moved_pyr1"] = True
+                    logger.info(f"🛡️ [MT5 BREAKEVEN T1] Dời SL Pyramid T1 Ticket {pyr1_ticket} về BE ${pyr1_be:,.2f}")
+
+            base_vol = float(position_dict.get("volume", 0.01))
+            cur_sl_for_pyr2 = tracking_state.get("current_sl", current_sl)
+            logger.info(f"🚀 [MT5 PYRAMID T2] Ticket {ticket} ({sym} {side}) đạt {current_r:.2f}R + Phá đỉnh/đáy mới -> Kích hoạt lệnh nhồi Tầng 2 (25%)")
+            pyr2_res = await self.open_pyramid_order(
+                base_ticket=ticket,
+                side=side,
+                base_volume=base_vol,
+                current_sl=cur_sl_for_pyr2,
+                symbol=sym,
+                base_comment=position_dict.get("comment"),
+                tier=2,
+            )
+            if pyr2_res.get("success"):
+                tracking_state["is_pyramided_t2"] = True
+                tracking_state["pyramid_ticket_2"] = pyr2_res.get("ticket")
+                actions.append({
+                    "action": "PYRAMID_T2",
+                    "symbol": sym,
+                    "ticket": pyr2_res.get("ticket"),
+                    "volume": pyr2_res.get("volume"),
+                    "price": pyr2_res.get("price"),
+                    "tier": 2,
+                })
+
+        # Bước 3: Chandelier Trailing Stop (+3.0R) cho lệnh gốc và các chân pyramid
         if current_r >= settings.chandelier_r_threshold and atr > 0:
             if side == "BUY":
                 trail_sl = tracking_state["highest_high"] - settings.chandelier_atr_mult * atr
@@ -527,6 +582,11 @@ class MT5Executor:
                     mod_res = self.modify_position_sl(ticket, trail_sl, sym)
                     if mod_res.get("success"):
                         tracking_state["current_sl"] = trail_sl
+                        # Dời SL cho các chân pyramid
+                        for pyr_key in ("pyramid_ticket_1", "pyramid_ticket_2"):
+                            ptick = tracking_state.get(pyr_key)
+                            if ptick:
+                                self.modify_position_sl(ptick, trail_sl, sym)
                         actions.append({
                             "action": "CHANDELIER",
                             "symbol": sym,
@@ -542,6 +602,10 @@ class MT5Executor:
                     mod_res = self.modify_position_sl(ticket, trail_sl, sym)
                     if mod_res.get("success"):
                         tracking_state["current_sl"] = trail_sl
+                        for pyr_key in ("pyramid_ticket_1", "pyramid_ticket_2"):
+                            ptick = tracking_state.get(pyr_key)
+                            if ptick:
+                                self.modify_position_sl(ptick, trail_sl, sym)
                         actions.append({
                             "action": "CHANDELIER",
                             "symbol": sym,

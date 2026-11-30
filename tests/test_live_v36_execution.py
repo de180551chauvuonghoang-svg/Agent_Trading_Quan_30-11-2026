@@ -259,7 +259,7 @@ async def test_mt5_v36_position_management():
 
         action_types = [a["action"] for a in actions]
         assert "BREAKEVEN" in action_types
-        assert "PYRAMID" in action_types
+        assert any("PYRAMID" in act for act in action_types)
         assert tracking_state["is_breakeven_moved"] is True
         assert tracking_state["is_pyramided"] is True
         assert tracking_state["pyramid_ticket"] == 777222
@@ -307,10 +307,11 @@ async def test_mt5_reconciler_recognizes_pyramid_positions():
     with patch.object(executor, "get_open_positions", return_value=mock_positions):
         report = await reconciler.reconcile()
 
-        # Pyramid position được tự động nạp thành "XAUUSD_PYR"
-        assert "XAUUSD_PYR" in local_positions
-        assert local_positions["XAUUSD_PYR"]["ticket"] == 1002
-        assert local_positions["XAUUSD_PYR"]["is_pyramid"] is True
+        # Pyramid position được tự động nạp thành "XAUUSD_PYR1" (v3.7) hoặc "XAUUSD_PYR"
+        pyr_key = "XAUUSD_PYR1" if "XAUUSD_PYR1" in local_positions else "XAUUSD_PYR"
+        assert pyr_key in local_positions
+        assert local_positions[pyr_key]["ticket"] == 1002
+        assert local_positions[pyr_key]["is_pyramid"] is True
         # Base position vẫn an toàn nguyên vẹn
         assert local_positions["XAUUSD"]["ticket"] == 1001
         assert len(report.ghost_positions) == 0

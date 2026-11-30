@@ -54,7 +54,8 @@ class MT5StateReconciler:
             for ticket, p in mt5_pos_map.items():
                 sym = p["symbol"]
                 comment = str(p.get("comment", ""))
-                pos_key = f"{sym}_PYR" if "_PYR" in comment else sym
+                pyr_level = 2 if "_PYR2" in comment else (1 if ("_PYR1" in comment or "_PYR" in comment) else 0)
+                pos_key = f"{sym}_PYR{pyr_level}" if pyr_level > 0 else sym
 
                 if pos_key not in self.local_positions:
                     report.is_synced = False
@@ -72,7 +73,8 @@ class MT5StateReconciler:
                         "stop_loss": p["sl"],
                         "take_profit": p["tp"],
                         "comment": comment,
-                        "is_pyramid": "_PYR" in comment,
+                        "is_pyramid": pyr_level > 0,
+                        "pyramid_level": pyr_level,
                         "is_orphan": True,
                     }
 

@@ -40,10 +40,13 @@ class Settings(BaseSettings):
     binance_ws_live_url: str = Field(default="wss://fstream.binance.com")
     binance_ws_testnet_url: str = Field(default="wss://stream.binancefuture.com")
 
-    # Alpha v3.5 & v3.6 Portfolio Configuration
+    # Alpha v3.5, v3.6 & v3.7 Portfolio Configuration
     portfolio_symbols: list[str] = Field(
-        default=["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"],
-        description="5 cặp tài sản trong danh mục chính thức"
+        default=[
+            "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
+            "LINKUSDT", "DOGEUSDT", "ADAUSDT", "LTCUSDT"
+        ],
+        description="9 cặp tài sản trong danh mục chính thức sau sàng lọc Gatekeeping v3.7"
     )
     portfolio_timeframe: str = Field(default="4h", description="Khung thời gian giao dịch chính")
 
@@ -56,17 +59,22 @@ class Settings(BaseSettings):
     news_buffer_after_min: int = Field(default=15, description="Mở khóa sau tin đỏ (phút)")
     news_cache_ttl_sec: int = Field(default=3600 * 4, description="TTL cache lịch tin tức trong Redis (giây)")
 
-    # Risk Management & Circuit Breaker (Alpha v3.6 specs)
+    # Risk Management & Circuit Breaker (Alpha v3.7 specs)
     max_account_risk_per_trade: float = Field(default=0.012, description="1.20% rủi ro tài khoản / lệnh")
     daily_max_drawdown: float = Field(default=0.04, description="Ngắt mạch khẩn cấp khi lỗ 4% trong ngày")
-    max_concurrent_trades: int = Field(default=3)
+    max_concurrent_trades: int = Field(default=4, description="Tối đa 4 vị thế mở đồng thời")
+    max_directional_positions: int = Field(default=3, description="Tối đa 3 vị thế cùng chiều")
     max_portfolio_leverage: float = Field(default=3.5, description="Đòn bẩy tối đa danh mục 3.5x")
     state_reconciliation_interval_sec: int = Field(default=30)
 
-    # Alpha v3.6 Scaling & Pyramiding & Chandelier Parameters
-    enable_v36_features: bool = Field(default=True, description="Kích hoạt tính năng Alpha v3.6 (Breakeven, Pyramid, Chandelier)")
-    pyramid_r_threshold: float = Field(default=1.5, description="Ngưỡng lợi nhuận +1.5R để dời Breakeven & cho phép Pyramiding")
-    pyramid_size_mult: float = Field(default=0.5, description="Tỷ lệ quy mô lệnh nhồi (50% lệnh gốc)")
+    # Alpha v3.6 & v3.7 Scaling & Multi-Stage Pyramiding Parameters
+    enable_v36_features: bool = Field(default=True, description="Kích hoạt tính năng Alpha v3.6/v3.7 (Breakeven, Pyramid, Chandelier)")
+    pyramid_r_threshold: float = Field(default=1.5, description="Ngưỡng lợi nhuận +1.5R để dời Breakeven & cho phép Pyramiding Tầng 1")
+    pyramid_size_mult: float = Field(default=0.5, description="Tỷ lệ quy mô lệnh nhồi Tầng 1 (50% lệnh gốc)")
+    gold_max_pyramids: int = Field(default=2, description="Số tầng nhồi tối đa cho Vàng (2 tầng cho Alpha v3.7)")
+    gold_pyramid2_r_threshold: float = Field(default=2.5, description="Ngưỡng lợi nhuận +2.5R cho nhồi Tầng 2 Vàng")
+    gold_pyramid2_size_mult: float = Field(default=0.25, description="Tỷ lệ quy mô lệnh nhồi Tầng 2 Vàng (25% lệnh gốc)")
+    gold_pyramid2_atr_sl_mult: float = Field(default=2.0, description="Hệ số ATR SL cho nhồi Tầng 2 Vàng")
     chandelier_r_threshold: float = Field(default=3.0, description="Ngưỡng lợi nhuận +3.0R để kích hoạt Chandelier Trailing")
     chandelier_atr_mult: float = Field(default=2.0, description="Hệ số ATR Trailing Stop (2.0x ATR)")
 

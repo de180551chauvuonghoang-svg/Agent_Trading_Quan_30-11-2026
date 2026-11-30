@@ -1,53 +1,83 @@
-import os
-from pathlib import Path
-from datetime import datetime, timezone
-from typing import Dict, Any, List, Optional
+import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import List, Optional, Dict, Any, Tuple
 import aiosqlite
-import sqlite3
-
-from src.config.settings import settings
+import pandas as pd
 from src.core.logging import logger
+
+def classify_losing_trade(
+    net_pnl: float,
+    gross_pnl: float,
+    mfe_r: float,
+    holding_bars: int,
+    pyramid_level: int,
+) -> Optional[str]:
+    """
+    Bộ chẩn đoán nguyên nhân lệnh thua tự động (Loss Post-Mortem Classifier):
+    1. FALSE_BREAKOUT_WHIPSAW: Cắt lỗ nhanh trong <= 3 nến 4H và mfe_r < 0.5.
+    2. PROFIT_GIVEBACK_PRE_BE: Giá từng chạy đúng hướng đạt mfe_r >= 1.0 nhưng quay đầu cắn SL trước khi chạm ngưỡng Breakeven +1.5R.
+    3. PYRAMID_PULLBACK_STOP: Lệnh nhồi (pyramid_level >= 1) bị quét SL do nhịp điều chỉnh.
+    4. TREND_EXHAUSTION_CHOP: Giữ lệnh kéo dài (> 10 nến 4H) trong vùng giằng co rồi mới chạm SL.
+    5. FEE_SWAP_DRAG: Lãi gộp (gross_pnl >= 0) nhưng thành lỗ ròng do phí sàn, funding hoặc swap qua đêm.
+    """
+    if net_pnl >= 0:
+        return None
+
+    # Nhóm 5: Fee & Swap Drag
+    if gross_pnl >= 0 and net_pnl < 0:
+        return "FEE_SWAP_DRAG"
+
+    # Nhóm 3: Pyramid Pullback Stop
+    if pyramid_level >= 1:
+        return "PYRAMID_PULLBACK_STOP"
+
+    # Nhóm 2: Lãi từng >= +1.0R nhưng bị tuột trước khi chạm +1.5R
+    if mfe_r >= 1.0:
+        return "PROFIT_GIVEBACK_PRE_BE"
+
+    # Nhóm 1: False Breakout Whipsaw (<= 3 nến và mfe_r < 0.5)
+    if holding_bars <= 3 and mfe_r < 0.5:
+        return "FALSE_BREAKOUT_WHIPSAW"
+
+    # Nhóm 4: Trend Exhaustion Chop (giữ > 10 nến giằng co)
+    if holding_bars > 10:
+        return "TREND_EXHAUSTION_CHOP"
+
+    return "OTHER_LOSS"
+
 
 class SQLiteStore:
     """
-    Cơ sở dữ liệu SQLite tối ưu hóa cao cho Quant Trading Desk Control Center:
-    - Lưu trữ cục bộ tại data/trading_bot.db.
-    - Cấu hình chống khóa file khi đọc/ghi đồng thời (Concurrent Anti-Lock):
-      + PRAGMA journal_mode = WAL (Write-Ahead Logging)
-      + PRAGMA synchronous = NORMAL
-      + PRAGMA busy_timeout = 30000 (30 giây timeout)
-    - 3 Bảng chuẩn hóa:
-      1. closed_trades: Lịch sử mọi lệnh đóng (PnL, Phí, Swap, R-multiple, Pyramid)
-      2. equity_snapshots: Đường cong vốn hợp nhất (ghi định kỳ mỗi 15 phút)
-      3. system_events: Sự kiện hệ thống và tín hiệu v3.6 (Breakeven, Pyramid, Chandelier, v.v.)
+    Cơ sở dữ liệu SQLite quản lý giao dịch, snapshot vốn và nhật ký hệ thống:
+    - Bật PRAGMA journal_mode=WAL; cho phép đọc/ghi đồng thời không khóa file.
+    - PRAGMA synchronous=NORMAL; tăng tốc độ I/O và busy_timeout=30.0s chống xung đột.
+    - Hỗ trợ Schema Migration tự động an toàn cho Alpha v3.7 (Loss Post-Mortem & Multi-Stage Pyramids).
     """
 
-    def __init__(self, db_path: Optional[str] = None):
-        self.db_path = db_path or settings.sqlite_db_path
-        self._ensure_directory()
+    def __init__(self, db_path: str = "data/trading_bot.db"):
+        self.db_path = Path(db_path)
 
-    def _ensure_directory(self) -> None:
-        """Tự động tạo thư mục cha nếu chưa tồn tại."""
-        p = Path(self.db_path)
-        p.parent.mkdir(parents=True, exist_ok=True)
+    def _ensure_directory(self):
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
     @asynccontextmanager
     async def connect(self):
-        """Mở kết nối aiosqlite an toàn qua context manager với WAL mode và timeout 30s."""
+        """Async context manager quản lý kết nối SQLite an toàn với WAL mode."""
         self._ensure_directory()
         conn = await aiosqlite.connect(self.db_path, timeout=30.0)
         conn.row_factory = aiosqlite.Row
-        await conn.execute("PRAGMA journal_mode=WAL;")
-        await conn.execute("PRAGMA synchronous=NORMAL;")
-        await conn.execute("PRAGMA busy_timeout=30000;")
         try:
+            await conn.execute("PRAGMA journal_mode=WAL;")
+            await conn.execute("PRAGMA synchronous=NORMAL;")
+            await conn.execute("PRAGMA busy_timeout=30000;")
             yield conn
         finally:
             await conn.close()
 
-    async def initialize(self) -> None:
-        """Khởi tạo cấu trúc bảng và chỉ mục tối ưu hóa truy vấn."""
+    async def initialize(self):
+        """Khởi tạo cấu trúc bảng, chỉ mục và tự động migrate các cột Alpha v3.7."""
         self._ensure_directory()
         logger.info(f"[SQLITE STORE] Khởi tạo cơ sở dữ liệu tại {self.db_path} (WAL Mode)...")
 
@@ -75,6 +105,25 @@ class SQLiteStore:
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_symbol ON closed_trades(symbol);")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_exit_time ON closed_trades(exit_time);")
+
+            # MIGRATION AN TOÀN CHO ALPHA V3.7
+            cursor = await conn.execute("PRAGMA table_info(closed_trades);")
+            rows = await cursor.fetchall()
+            existing_cols = {row["name"] for row in rows}
+
+            v37_columns = [
+                ("pyramid_level", "INTEGER NOT NULL DEFAULT 0"),
+                ("adx_at_entry", "REAL"),
+                ("holding_bars", "INTEGER DEFAULT 1"),
+                ("mfe_r", "REAL DEFAULT 0.0"),
+                ("mae_r", "REAL DEFAULT 0.0"),
+                ("loss_category", "TEXT"),
+                ("lesson_note", "TEXT"),
+            ]
+            for col_name, col_def in v37_columns:
+                if col_name not in existing_cols:
+                    await conn.execute(f"ALTER TABLE closed_trades ADD COLUMN {col_name} {col_def};")
+                    logger.info(f"[SQLITE STORE] Đã migrate thêm cột '{col_name}' vào closed_trades.")
 
             # 2. Bảng equity_snapshots
             await conn.execute("""
@@ -104,7 +153,7 @@ class SQLiteStore:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_events_timestamp ON system_events(timestamp);")
 
             await conn.commit()
-        logger.info("[SQLITE STORE] Khởi tạo 3 bảng chuẩn hóa thành công.")
+        logger.info("[SQLITE STORE] Khởi tạo & Migration cơ sở dữ liệu thành công.")
 
     async def record_closed_trade(
         self,
@@ -123,8 +172,15 @@ class SQLiteStore:
         r_multiple: float,
         is_pyramid: bool,
         exit_reason: str,
+        pyramid_level: int = 0,
+        adx_at_entry: Optional[float] = None,
+        holding_bars: int = 1,
+        mfe_r: float = 0.0,
+        mae_r: float = 0.0,
+        loss_category: Optional[str] = None,
+        lesson_note: Optional[str] = None,
     ) -> int:
-        """Ghi nhận một giao dịch đóng vào SQLite."""
+        """Ghi nhận một giao dịch đóng vào SQLite kèm phân loại lệnh thua tự động."""
         def _to_iso(t: Any) -> str:
             if isinstance(t, datetime):
                 return t.isoformat()
@@ -132,14 +188,28 @@ class SQLiteStore:
                 return datetime.fromtimestamp(t, tz=timezone.utc).isoformat()
             return str(t)
 
+        # Tự động chẩn đoán nhóm lỗi nếu là lệnh thua
+        if net_pnl < 0 and not loss_category:
+            loss_category = classify_losing_trade(
+                net_pnl=net_pnl,
+                gross_pnl=gross_pnl,
+                mfe_r=mfe_r,
+                holding_bars=holding_bars,
+                pyramid_level=pyramid_level or (1 if is_pyramid else 0),
+            )
+
+        actual_pyr_level = pyramid_level if pyramid_level > 0 else (1 if is_pyramid else 0)
+
         async with self.connect() as conn:
             cursor = await conn.execute(
                 """
                 INSERT INTO closed_trades (
                     market, symbol, side, entry_time, exit_time,
                     entry_price, exit_price, size, gross_pnl, fee_or_spread,
-                    funding_or_swap, net_pnl, r_multiple, is_pyramid, exit_reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    funding_or_swap, net_pnl, r_multiple, is_pyramid, exit_reason,
+                    pyramid_level, adx_at_entry, holding_bars, mfe_r, mae_r,
+                    loss_category, lesson_note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     market.upper(),
@@ -157,10 +227,27 @@ class SQLiteStore:
                     float(r_multiple),
                     1 if is_pyramid else 0,
                     str(exit_reason),
+                    int(actual_pyr_level),
+                    float(adx_at_entry) if adx_at_entry is not None else None,
+                    int(holding_bars),
+                    float(mfe_r),
+                    float(mae_r),
+                    loss_category,
+                    lesson_note,
                 )
             )
             await conn.commit()
             return cursor.lastrowid or 0
+
+    async def update_trade_lesson_note(self, trade_id: int, lesson_note: str) -> bool:
+        """Cập nhật ghi chú bài học kinh nghiệm (Loss Post-Mortem Note) cho một lệnh."""
+        async with self.connect() as conn:
+            cursor = await conn.execute(
+                "UPDATE closed_trades SET lesson_note = ? WHERE id = ?",
+                (lesson_note.strip(), trade_id)
+            )
+            await conn.commit()
+            return cursor.rowcount > 0
 
     async def record_equity_snapshot(
         self,
@@ -203,7 +290,7 @@ class SQLiteStore:
         symbol: Optional[str] = None,
         timestamp: Optional[datetime] = None,
     ) -> int:
-        """Ghi nhận sự kiện hệ thống (Breakeven, Pyramid, Chandelier, Circuit Breaker, Kill-Switch...)."""
+        """Ghi nhận sự kiện hệ thống."""
         ts = timestamp or datetime.now(timezone.utc)
         iso_ts = ts.isoformat()
 
@@ -229,10 +316,13 @@ class SQLiteStore:
         self,
         market: Optional[str] = None,
         symbol: Optional[str] = None,
+        outcome: Optional[str] = None, # 'win', 'loss', 'pyramid'
+        loss_category: Optional[str] = None,
+        search: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
     ) -> Dict[str, Any]:
-        """Truy vấn danh sách lệnh đóng có phân trang và bộ lọc."""
+        """Truy vấn danh sách lệnh đóng có phân trang và bộ lọc chuyên sâu."""
         query = "SELECT * FROM closed_trades WHERE 1=1"
         count_query = "SELECT COUNT(*) as cnt FROM closed_trades WHERE 1=1"
         params: List[Any] = []
@@ -245,6 +335,26 @@ class SQLiteStore:
             query += " AND symbol = ?"
             count_query += " AND symbol = ?"
             params.append(symbol.upper())
+        if outcome:
+            out = outcome.lower()
+            if out == "win":
+                query += " AND net_pnl > 0"
+                count_query += " AND net_pnl > 0"
+            elif out == "loss":
+                query += " AND net_pnl <= 0"
+                count_query += " AND net_pnl <= 0"
+            elif out == "pyramid":
+                query += " AND (is_pyramid = 1 OR pyramid_level > 0)"
+                count_query += " AND (is_pyramid = 1 OR pyramid_level > 0)"
+        if loss_category:
+            query += " AND loss_category = ?"
+            count_query += " AND loss_category = ?"
+            params.append(loss_category.upper())
+        if search:
+            s_param = f"%{search.strip()}%"
+            query += " AND (symbol LIKE ? OR exit_reason LIKE ? OR lesson_note LIKE ?)"
+            count_query += " AND (symbol LIKE ? OR exit_reason LIKE ? OR lesson_note LIKE ?)"
+            params.extend([s_param, s_param, s_param])
 
         query += " ORDER BY exit_time DESC LIMIT ? OFFSET ?"
         exec_params = list(params) + [limit, offset]
@@ -264,6 +374,144 @@ class SQLiteStore:
             "offset": offset,
             "trades": trades,
         }
+
+    async def get_loss_postmortem_analytics(self) -> Dict[str, Any]:
+        """Thống kê tổng hợp Loss Post-Mortem phục vụ phân tích lệnh thua và gợi ý cải tiến."""
+        async with self.connect() as conn:
+            # 1. Tổng quát lệnh thua
+            cursor = await conn.execute("""
+                SELECT
+                    COUNT(*) as total_losing_trades,
+                    COALESCE(ABS(SUM(net_pnl)), 0.0) as total_loss_amount,
+                    COALESCE(AVG(ABS(net_pnl)), 0.0) as avg_loss_amount,
+                    COALESCE(AVG(holding_bars), 0.0) as avg_holding_bars,
+                    COALESCE(SUM(CASE WHEN mfe_r >= 1.0 THEN 1 ELSE 0 END), 0) as mfe_gte_1r_count,
+                    COALESCE(SUM(CASE WHEN is_pyramid = 1 OR pyramid_level > 0 THEN 1 ELSE 0 END), 0) as pyramid_loss_count
+                FROM closed_trades
+                WHERE net_pnl < 0
+            """)
+            summary_row = await cursor.fetchone()
+            total_losses = summary_row["total_losing_trades"] if summary_row else 0
+
+            if total_losses == 0:
+                return {
+                    "total_losing_trades": 0,
+                    "total_loss_amount": 0.0,
+                    "avg_loss_amount": 0.0,
+                    "avg_holding_bars": 0.0,
+                    "mfe_gte_1r_pct": 0.0,
+                    "pyramid_loss_pct": 0.0,
+                    "category_breakdown": [],
+                    "top_losing_symbols": [],
+                    "recent_lessons": [],
+                    "recommendations": ["Chưa có dữ liệu lệnh thua nào được ghi nhận."],
+                }
+
+            # 2. Phân bổ theo Loss Category
+            cat_cursor = await conn.execute("""
+                SELECT
+                    COALESCE(loss_category, 'OTHER_LOSS') as category,
+                    COUNT(*) as count,
+                    COALESCE(ABS(SUM(net_pnl)), 0.0) as total_loss
+                FROM closed_trades
+                WHERE net_pnl < 0
+                GROUP BY COALESCE(loss_category, 'OTHER_LOSS')
+                ORDER BY count DESC
+            """)
+            cat_rows = await cat_cursor.fetchall()
+            category_breakdown = [
+                {
+                    "category": r["category"],
+                    "count": r["count"],
+                    "pct": round((r["count"] / total_losses) * 100.0, 1),
+                    "total_loss": round(r["total_loss"], 2),
+                }
+                for r in cat_rows
+            ]
+
+            # 3. Top Symbol thua nhiều nhất
+            sym_cursor = await conn.execute("""
+                SELECT
+                    symbol,
+                    COUNT(*) as loss_count,
+                    COALESCE(ABS(SUM(net_pnl)), 0.0) as total_loss
+                FROM closed_trades
+                WHERE net_pnl < 0
+                GROUP BY symbol
+                ORDER BY total_loss DESC
+                LIMIT 5
+            """)
+            sym_rows = await sym_cursor.fetchall()
+            top_losing_symbols = [
+                {
+                    "symbol": r["symbol"],
+                    "loss_count": r["loss_count"],
+                    "total_loss": round(r["total_loss"], 2),
+                }
+                for r in sym_rows
+            ]
+
+            # 4. Danh sách các lệnh có ghi chú bài học gần nhất
+            lesson_cursor = await conn.execute("""
+                SELECT id, symbol, side, exit_time, net_pnl, loss_category, lesson_note
+                FROM closed_trades
+                WHERE lesson_note IS NOT NULL AND TRIM(lesson_note) != ''
+                ORDER BY exit_time DESC
+                LIMIT 8
+            """)
+            lesson_rows = await lesson_cursor.fetchall()
+            recent_lessons = [dict(r) for r in lesson_rows]
+
+            mfe_gte_1r_count = summary_row["mfe_gte_1r_count"]
+            mfe_gte_1r_pct = round((mfe_gte_1r_count / total_losses) * 100.0, 1)
+            pyr_loss_count = summary_row["pyramid_loss_count"]
+            pyr_loss_pct = round((pyr_loss_count / total_losses) * 100.0, 1)
+
+            # 5. Đề xuất cải tiến tự động (Actionable Quantitative Recommendations)
+            recommendations: List[str] = []
+            if mfe_gte_1r_pct >= 20.0:
+                recommendations.append(
+                    f"Có {mfe_gte_1r_pct}% lệnh thua từng đạt MFE >= +1.0R nhưng bị tuột lãi trước khi tới Breakeven +1.5R. Cân nhắc thử nghiệm hạ mốc kích hoạt Breakeven xuống +1.0R hoặc +1.2R."
+                )
+
+            whipsaw = next((c for c in category_breakdown if c["category"] == "FALSE_BREAKOUT_WHIPSAW"), None)
+            if whipsaw and whipsaw["pct"] >= 35.0:
+                recommendations.append(
+                    f"Tỷ lệ False Breakout Whipsaw chiếm {whipsaw['pct']}% lệnh thua. Cân nhắc nâng ngưỡng lọc Trend Regime ADX từ 20.0 lên 22.0 để tránh bẫy sideway giả."
+                )
+
+            fee_drag = next((c for c in category_breakdown if c["category"] == "FEE_SWAP_DRAG"), None)
+            if fee_drag and fee_drag["pct"] >= 15.0:
+                recommendations.append(
+                    f"Có {fee_drag['pct']}% lệnh chịu áp lực bào mòn vốn từ Phí và Swap đêm. Kiểm tra tần suất giao dịch và hạn chế giữ lệnh Vàng qua đêm thứ Tư (Triple Swap)."
+                )
+
+            if not recommendations:
+                recommendations.append(
+                    "Tỷ lệ phân bổ nguyên nhân thua lỗ cân bằng và nằm trong biên độ kiểm soát của quy tắc quản trị vốn Fixed Fractional."
+                )
+
+            return {
+                "total_losing_trades": total_losses,
+                "total_loss_amount": round(summary_row["total_loss_amount"], 2),
+                "avg_loss_amount": round(summary_row["avg_loss_amount"], 2),
+                "avg_holding_bars": round(summary_row["avg_holding_bars"], 1),
+                "mfe_gte_1r_pct": mfe_gte_1r_pct,
+                "pyramid_loss_pct": pyr_loss_pct,
+                "category_breakdown": category_breakdown,
+                "top_losing_symbols": top_losing_symbols,
+                "recent_lessons": recent_lessons,
+                "recommendations": recommendations,
+            }
+
+    async def get_all_closed_trades_df(self) -> pd.DataFrame:
+        """Lấy toàn bộ lịch sử lệnh để xuất CSV."""
+        async with self.connect() as conn:
+            cursor = await conn.execute("SELECT * FROM closed_trades ORDER BY exit_time DESC")
+            rows = await cursor.fetchall()
+            if not rows:
+                return pd.DataFrame()
+            return pd.DataFrame([dict(r) for r in rows])
 
     async def get_equity_history(self, limit: int = 200) -> List[Dict[str, Any]]:
         """Truy vấn lịch sử snapshot vốn để vẽ biểu đồ Equity Curve."""
@@ -304,7 +552,7 @@ class SQLiteStore:
                     COALESCE(SUM(net_pnl), 0.0) as total_net_pnl,
                     COALESCE(SUM(CASE WHEN net_pnl > 0 THEN net_pnl ELSE 0 END), 0.0) as gross_profit,
                     COALESCE(ABS(SUM(CASE WHEN net_pnl < 0 THEN net_pnl ELSE 0 END)), 0.0) as gross_loss,
-                    COALESCE(SUM(CASE WHEN is_pyramid = 1 THEN 1 ELSE 0 END), 0) as pyramid_trades
+                    COALESCE(SUM(CASE WHEN is_pyramid = 1 OR pyramid_level > 0 THEN 1 ELSE 0 END), 0) as pyramid_trades
                 FROM closed_trades
             """)
             row = await cursor.fetchone()

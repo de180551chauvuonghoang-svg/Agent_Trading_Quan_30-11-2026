@@ -5,7 +5,7 @@ from typing import Dict, Any, List, Optional
 from collections import deque
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Header, HTTPException, Depends, Query, status
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Header, HTTPException, Depends, Query, status, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -13,6 +13,9 @@ from pydantic import BaseModel
 from src.config.settings import settings
 from src.core.logging import logger
 from src.database.sqlite_store import sqlite_store
+
+class TradeNoteRequest(BaseModel):
+    lesson_note: str
 
 # Ring buffer lưu trữ 100 dòng log gần nhất để stream qua WebSocket
 LOG_STREAM_BUFFER: deque = deque(maxlen=100)
@@ -277,7 +280,9 @@ async def get_positions():
                 if initial_r > 0:
                     r_mult = (cur_p - open_p) / initial_r if side == "BUY" else (open_p - cur_p) / initial_r
 
-                is_pyr = "_PYR" in str(gp.get("comment", "")) or bool(t_state.get("is_pyramided", False))
+                comment = str(gp.get("comment", ""))
+                pyr_level = 2 if "_PYR2" in comment else (1 if ("_PYR1" in comment or "_PYR" in comment) else 0)
+                is_pyr = (pyr_level > 0) or bool(t_state.get("is_pyramided", False))
 
                 results.append({
                     "market": "GOLD",
@@ -291,6 +296,7 @@ async def get_positions():
                     "r_multiple": round(r_mult, 2),
                     "is_breakeven": bool(t_state.get("is_breakeven_moved", False)),
                     "is_pyramided": is_pyr,
+                    "pyramid_level": pyr_level,
                     "chandelier_active": r_mult >= settings.chandelier_r_threshold,
                     "ticket": ticket,
                 })
@@ -303,16 +309,50 @@ async def get_positions():
 async def get_trades(
     market: Optional[str] = Query(None),
     symbol: Optional[str] = Query(None),
+    outcome: Optional[str] = Query(None),
+    loss_category: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ):
-    """Truy vấn lịch sử lệnh đóng từ SQLite."""
+    """Truy vấn lịch sử lệnh đóng từ SQLite với bộ lọc chi tiết cho Alpha v3.7."""
     return await sqlite_store.get_closed_trades(
         market=market,
         symbol=symbol,
+        outcome=outcome,
+        loss_category=loss_category,
+        search=search,
         limit=limit,
         offset=offset,
     )
+
+@app.get("/api/trades/export.csv")
+async def export_trades_csv():
+    """Xuất toàn bộ lịch sử lệnh giao dịch thành file CSV để đối soát."""
+    df = await sqlite_store.get_all_closed_trades_df()
+    csv_str = df.to_csv(index=False)
+    return Response(
+        content=csv_str,
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=closed_trades_v37.csv"}
+    )
+
+@app.get("/api/analytics/loss-postmortem")
+async def get_loss_postmortem_analytics():
+    """Thống kê chuyên sâu Loss Post-Mortem và các đề xuất cải tiến tham số tự động."""
+    return await sqlite_store.get_loss_postmortem_analytics()
+
+@app.post("/api/trades/{trade_id}/note")
+async def update_trade_lesson_note(
+    trade_id: int,
+    req: TradeNoteRequest,
+    _auth: bool = Depends(verify_dashboard_pin)
+):
+    """Cập nhật ghi chú bài học kinh nghiệm (Lesson Note) cho lệnh giao dịch (Yêu cầu PIN)."""
+    success = await sqlite_store.update_trade_lesson_note(trade_id, req.lesson_note)
+    if not success:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy Trade #{trade_id} để cập nhật ghi chú.")
+    return {"success": True, "message": f"Đã lưu bài học kinh nghiệm cho Trade #{trade_id} thành công."}
 
 @app.get("/api/equity-history")
 async def get_equity_history(limit: int = Query(100, ge=10, le=500)):
@@ -392,9 +432,10 @@ async def close_position(req: ClosePositionRequest, _auth: bool = Depends(verify
         res = await orch.gold_executor.close_position(ticket)
         if res.get("success"):
             tracking_st = orch.gold_tracking_states.pop(ticket, {})
-            pyr_ticket = tracking_st.get("pyramid_ticket")
-            if pyr_ticket:
-                await orch.gold_executor.close_position(pyr_ticket)
+            for pyr_k in ("pyramid_ticket", "pyramid_ticket_1", "pyramid_ticket_2"):
+                pyr_tick = tracking_st.get(pyr_k)
+                if pyr_tick:
+                    await orch.gold_executor.close_position(pyr_tick)
 
             await sqlite_store.record_system_event(
                 level="INFO",

@@ -23,6 +23,7 @@ class GoldTradeRecord:
     net_pnl_pct: float
     exit_reason: str
     is_pyramid: bool = False
+    pyramid_level: int = 0
 
 @dataclass
 class GoldBacktestMetrics:
@@ -84,6 +85,10 @@ class GoldBacktestEngine:
         pyramid_r_threshold: float = 1.5,
         pyramid_size_mult: float = 0.5,
         pyramid_atr_sl_mult: float = 2.5,
+        gold_max_pyramids: int = 1,
+        pyramid2_r_threshold: float = 2.5,
+        pyramid2_size_mult: float = 0.25,
+        pyramid2_atr_sl_mult: float = 2.0,
         chandelier_r_threshold: float = 3.0,
         chandelier_atr_mult: float = 2.0,
     ):
@@ -103,6 +108,10 @@ class GoldBacktestEngine:
         self.pyramid_r_threshold = pyramid_r_threshold
         self.pyramid_size_mult = pyramid_size_mult
         self.pyramid_atr_sl_mult = pyramid_atr_sl_mult
+        self.gold_max_pyramids = gold_max_pyramids
+        self.pyramid2_r_threshold = pyramid2_r_threshold
+        self.pyramid2_size_mult = pyramid2_size_mult
+        self.pyramid2_atr_sl_mult = pyramid2_atr_sl_mult
         self.chandelier_r_threshold = chandelier_r_threshold
         self.chandelier_atr_mult = chandelier_atr_mult
 
@@ -187,8 +196,7 @@ class GoldBacktestEngine:
                     nightly_swap_orig = -1.0 * (swap_rate * open_pos["lots"] * mult)
                     open_pos["accumulated_swap_cost"] += nightly_swap_orig
 
-                    if open_pos.get("pyramid_leg") is not None:
-                        pyr = open_pos["pyramid_leg"]
+                    for pyr in open_pos.get("pyramid_legs", []):
                         nightly_swap_pyr = -1.0 * (swap_rate * pyr["lots"] * mult)
                         pyr["accumulated_swap_cost"] += nightly_swap_pyr
 
@@ -222,55 +230,60 @@ class GoldBacktestEngine:
                         exit_reason = "TAKE_PROFIT"
 
                 # Thoát pyramid leg riêng lẻ nếu chỉ chạm SL của pyramid mà không chạm SL gốc
-                pyr = open_pos.get("pyramid_leg")
-                if pyr is not None and not exit_triggered:
-                    pyr_sl = pyr["stop_loss"]
-                    pyr_exit = False
-                    pyr_exit_price = 0.0
-                    if pos_side == "BUY" and bar_low <= pyr_sl:
-                        pyr_exit = True
-                        pyr_exit_price = pyr_sl
-                    elif pos_side == "SELL" and bar_high >= pyr_sl:
-                        pyr_exit = True
-                        pyr_exit_price = pyr_sl
+                if not exit_triggered and open_pos.get("pyramid_legs"):
+                    spread_usd = self.get_effective_spread(row, ts)
+                    slippage = self.slippage_usd
+                    remaining_legs = []
+                    for pyr in open_pos["pyramid_legs"]:
+                        pyr_sl = pyr["stop_loss"]
+                        pyr_exit = False
+                        pyr_exit_price = 0.0
+                        if pos_side == "BUY" and bar_low <= pyr_sl:
+                            pyr_exit = True
+                            pyr_exit_price = pyr_sl
+                        elif pos_side == "SELL" and bar_high >= pyr_sl:
+                            pyr_exit = True
+                            pyr_exit_price = pyr_sl
 
-                    if pyr_exit:
-                        spread_usd = self.get_effective_spread(row, ts)
-                        slippage = self.slippage_usd
-                        if pos_side == "BUY":
-                            exec_pyr_exit = pyr_exit_price - slippage
+                        if pyr_exit:
+                            if pos_side == "BUY":
+                                exec_pyr_exit = pyr_exit_price - slippage
+                            else:
+                                exec_pyr_exit = pyr_exit_price + spread_usd + slippage
+
+                            pyr_gross = (
+                                (exec_pyr_exit - pyr["exec_entry_price"]) * pyr["units"]
+                                if pos_side == "BUY"
+                                else (pyr["exec_entry_price"] - exec_pyr_exit) * pyr["units"]
+                            )
+                            pyr_net = pyr_gross - pyr["accumulated_swap_cost"]
+                            current_equity += pyr_net
+
+                            trades.append(GoldTradeRecord(
+                                entry_time=pyr["entry_time"],
+                                exit_time=ts,
+                                symbol="XAUUSD",
+                                side=pos_side,
+                                entry_price=pyr["exec_entry_price"],
+                                exit_price=exec_pyr_exit,
+                                lots=pyr["lots"],
+                                units=pyr["units"],
+                                gross_pnl=pyr_gross + pyr["entry_spread_cost"] + pyr["entry_slippage_cost"],
+                                spread_cost=pyr["entry_spread_cost"] + (spread_usd * pyr["units"] if pos_side == "SELL" else 0.0),
+                                slippage_cost=pyr["entry_slippage_cost"] + (slippage * pyr["units"]),
+                                swap_cost=pyr["accumulated_swap_cost"],
+                                net_pnl=pyr_net,
+                                net_pnl_pct=(pyr_net / current_equity) * 100.0,
+                                exit_reason="PYRAMID_STOP_LOSS",
+                                is_pyramid=True,
+                                pyramid_level=pyr.get("tier", 1)
+                            ))
                         else:
-                            exec_pyr_exit = pyr_exit_price + spread_usd + slippage
+                            remaining_legs.append(pyr)
+                    open_pos["pyramid_legs"] = remaining_legs
+                    open_pos["pyramid_leg"] = remaining_legs[0] if remaining_legs else None
 
-                        pyr_gross = (
-                            (exec_pyr_exit - pyr["exec_entry_price"]) * pyr["units"]
-                            if pos_side == "BUY"
-                            else (pyr["exec_entry_price"] - exec_pyr_exit) * pyr["units"]
-                        )
-                        pyr_net = pyr_gross - pyr["accumulated_swap_cost"]
-                        current_equity += pyr_net
-
-                        trades.append(GoldTradeRecord(
-                            entry_time=pyr["entry_time"],
-                            exit_time=ts,
-                            symbol="XAUUSD",
-                            side=pos_side,
-                            entry_price=pyr["exec_entry_price"],
-                            exit_price=exec_pyr_exit,
-                            lots=pyr["lots"],
-                            units=pyr["units"],
-                            gross_pnl=pyr_gross + pyr["entry_spread_cost"] + pyr["entry_slippage_cost"],
-                            spread_cost=pyr["entry_spread_cost"] + (spread_usd * pyr["units"] if pos_side == "SELL" else 0.0),
-                            slippage_cost=pyr["entry_slippage_cost"] + (slippage * pyr["units"]),
-                            swap_cost=pyr["accumulated_swap_cost"],
-                            net_pnl=pyr_net,
-                            net_pnl_pct=(pyr_net / current_equity) * 100.0,
-                            exit_reason="PYRAMID_STOP_LOSS",
-                            is_pyramid=True
-                        ))
-                        open_pos["pyramid_leg"] = None
-
-                # Nếu vị thế gốc thoát -> Đóng cả vị thế gốc và pyramid leg (nếu còn)
+                # Nếu vị thế gốc thoát -> Đóng cả vị thế gốc và toàn bộ pyramid legs (nếu còn)
                 if exit_triggered:
                     spread_usd = self.get_effective_spread(row, ts)
                     slippage = self.slippage_usd
@@ -303,11 +316,11 @@ class GoldBacktestEngine:
                         net_pnl=net_pnl,
                         net_pnl_pct=(net_pnl / current_equity) * 100.0,
                         exit_reason=exit_reason,
-                        is_pyramid=False
+                        is_pyramid=False,
+                        pyramid_level=0
                     ))
 
-                    if open_pos.get("pyramid_leg") is not None:
-                        pyr = open_pos["pyramid_leg"]
+                    for pyr in open_pos.get("pyramid_legs", []):
                         pyr_gross = (
                             (exec_exit_price - pyr["exec_entry_price"]) * pyr["units"]
                             if pos_side == "BUY"
@@ -331,7 +344,8 @@ class GoldBacktestEngine:
                             net_pnl=pyr_net,
                             net_pnl_pct=(pyr_net / current_equity) * 100.0,
                             exit_reason=exit_reason,
-                            is_pyramid=True
+                            is_pyramid=True,
+                            pyramid_level=pyr.get("tier", 1)
                         ))
 
                     open_pos = None
@@ -394,8 +408,7 @@ class GoldBacktestEngine:
                                 is_pyramid=False
                             ))
 
-                            if open_pos.get("pyramid_leg") is not None:
-                                pyr = open_pos["pyramid_leg"]
+                            for pyr in open_pos.get("pyramid_legs", []):
                                 pyr_gross = (
                                     (exec_exit_price - pyr["exec_entry_price"]) * pyr["units"]
                                     if open_pos["side"] == "BUY"
@@ -419,30 +432,40 @@ class GoldBacktestEngine:
                                     net_pnl=pyr_net,
                                     net_pnl_pct=(pyr_net / current_equity) * 100.0,
                                     exit_reason=reason,
-                                    is_pyramid=True
+                                    is_pyramid=True,
+                                    pyramid_level=pyr.get("tier", 1)
                                 ))
 
                             open_pos = None
 
                     # 3.2. KHỚP LỆNH PYRAMID PENDING (Tại Open nến i)
-                    if open_pos is not None and open_pos.get("pending_pyramid") and open_pos.get("pyramid_leg") is None:
+                    if open_pos is not None and open_pos.get("pending_pyramid_tier", 0) > 0:
+                        pending_tier = open_pos["pending_pyramid_tier"]
                         spread_usd = self.get_effective_spread(row, ts)
                         slippage = self.slippage_usd
-                        pyr_lots = max(round(open_pos["lots"] * self.pyramid_size_mult, 2), self.min_lots)
+
+                        if pending_tier == 1:
+                            pyr_lots = max(round(open_pos["lots"] * self.pyramid_size_mult, 2), self.min_lots)
+                            pyr_atr_sl_mult = self.pyramid_atr_sl_mult
+                        else:  # tier == 2
+                            pyr_lots = max(round(open_pos["lots"] * self.pyramid2_size_mult, 2), self.min_lots)
+                            pyr_atr_sl_mult = self.pyramid2_atr_sl_mult
+
                         pyr_units = pyr_lots * self.contract_size
 
                         if open_pos["side"] == "BUY":
                             pyr_exec = bar_open + spread_usd + slippage
-                            pyr_sl = pyr_exec - self.pyramid_atr_sl_mult * atr_val
+                            pyr_sl = pyr_exec - pyr_atr_sl_mult * atr_val
                             pyr_spread = spread_usd * pyr_units
                             pyr_slip = slippage * pyr_units
                         else:
                             pyr_exec = bar_open - slippage
-                            pyr_sl = pyr_exec + self.pyramid_atr_sl_mult * atr_val
+                            pyr_sl = pyr_exec + pyr_atr_sl_mult * atr_val
                             pyr_spread = 0.0
                             pyr_slip = slippage * pyr_units
 
-                        open_pos["pyramid_leg"] = {
+                        new_leg = {
+                            "tier": pending_tier,
                             "entry_time": ts,
                             "exec_entry_price": pyr_exec,
                             "lots": pyr_lots,
@@ -452,8 +475,13 @@ class GoldBacktestEngine:
                             "entry_slippage_cost": pyr_slip,
                             "accumulated_swap_cost": 0.0,
                         }
-                        open_pos["pyramid_count"] = 1
+                        if "pyramid_legs" not in open_pos:
+                            open_pos["pyramid_legs"] = []
+                        open_pos["pyramid_legs"].append(new_leg)
+                        open_pos["pyramid_count"] = pending_tier
+                        open_pos["pending_pyramid_tier"] = 0
                         open_pos["pending_pyramid"] = False
+                        open_pos["pyramid_leg"] = open_pos["pyramid_legs"][0]
 
                     # 3.3. XỬ LÝ VÀO LỆNH GỐC MỚI (ENTRY SIGNAL)
                     if open_pos is None and sig in ("BUY", "SELL"):
@@ -500,27 +528,32 @@ class GoldBacktestEngine:
                             "prev_highest_close": bar_open,
                             "prev_lowest_close": bar_open,
                             "is_breakeven_moved": False,
+                            "is_breakeven_moved_tier1": False,
+                            "is_breakeven_moved_tier2": False,
                             "is_chandelier_active": False,
+                            "pyramid_legs": [],
                             "pyramid_leg": None,
                             "pyramid_count": 0,
                             "pending_pyramid": False,
+                            "pending_pyramid_tier": 0,
                         }
 
-            # 4. CẬP NHẬT ALPHA V3.6: BREAKEVEN, PYRAMIDING & CHANDELIER STOP
+            # 4. CẬP NHẬT ALPHA V3.6/V3.7: BREAKEVEN, MULTI-STAGE PYRAMIDING & CHANDELIER STOP
             if open_pos is not None:
                 open_pos["highest_price"] = max(open_pos.get("highest_price", open_pos["exec_entry_price"]), bar_high)
                 open_pos["lowest_price"] = min(open_pos.get("lowest_price", open_pos["exec_entry_price"]), bar_low)
 
                 r_dist = open_pos["initial_risk_dist"]
 
-                # Step A: Tự động dời SL về Breakeven (+ spread + slippage) khi >= +1.5R
-                if self.enable_pyramiding and not open_pos["is_breakeven_moved"] and r_dist > 0:
+                # Step A: Tự động dời SL về Breakeven (+ spread + slippage) khi >= +1.5R (Tầng 1)
+                if self.enable_pyramiding and not open_pos.get("is_breakeven_moved_tier1", False) and r_dist > 0:
                     r_gain = (
                         (bar_close - open_pos["exec_entry_price"]) / r_dist
                         if open_pos["side"] == "BUY"
                         else (open_pos["exec_entry_price"] - bar_close) / r_dist
                     )
                     if r_gain >= self.pyramid_r_threshold:
+                        open_pos["is_breakeven_moved_tier1"] = True
                         open_pos["is_breakeven_moved"] = True
                         spread_usd = self.get_effective_spread(row, ts)
                         slippage = self.slippage_usd
@@ -531,20 +564,59 @@ class GoldBacktestEngine:
                             be_sl = open_pos["exec_entry_price"] - (spread_usd + 2.0 * slippage)
                             open_pos["stop_loss"] = min(open_pos["stop_loss"], be_sl)
 
-                # Step B: Trigger Pyramiding khi đóng nến vượt đỉnh/đáy mới
+                # Step B: Trigger Pyramiding Tầng 1 khi đóng nến vượt đỉnh/đáy mới
                 if (
                     self.enable_pyramiding
-                    and open_pos["is_breakeven_moved"]
+                    and open_pos.get("is_breakeven_moved_tier1", False)
                     and open_pos.get("pyramid_count", 0) == 0
-                    and open_pos.get("pyramid_leg") is None
-                    and not open_pos.get("pending_pyramid", False)
+                    and not open_pos.get("pending_pyramid_tier", 0)
                 ):
                     if open_pos["side"] == "BUY":
                         if bar_close > open_pos.get("prev_highest_close", open_pos["exec_entry_price"]):
+                            open_pos["pending_pyramid_tier"] = 1
                             open_pos["pending_pyramid"] = True
                     else:
                         if bar_close < open_pos.get("prev_lowest_close", open_pos["exec_entry_price"]):
+                            open_pos["pending_pyramid_tier"] = 1
                             open_pos["pending_pyramid"] = True
+
+                # Step C: Trigger Pyramiding Tầng 2 khi >= +2.5R và gold_max_pyramids >= 2
+                if (
+                    self.enable_pyramiding
+                    and self.gold_max_pyramids >= 2
+                    and open_pos.get("pyramid_count", 0) >= 1
+                    and r_dist > 0
+                ):
+                    r_gain = (
+                        (bar_close - open_pos["exec_entry_price"]) / r_dist
+                        if open_pos["side"] == "BUY"
+                        else (open_pos["exec_entry_price"] - bar_close) / r_dist
+                    )
+                    if r_gain >= self.pyramid2_r_threshold:
+                        # Dời SL của Leg 1 về BE của Leg 1
+                        if not open_pos.get("is_breakeven_moved_tier2", False):
+                            open_pos["is_breakeven_moved_tier2"] = True
+                            spread_usd = self.get_effective_spread(row, ts)
+                            slippage = self.slippage_usd
+                            for leg in open_pos.get("pyramid_legs", []):
+                                if leg.get("tier") == 1:
+                                    if open_pos["side"] == "BUY":
+                                        be_sl_leg1 = leg["exec_entry_price"] + spread_usd + 2.0 * slippage
+                                        leg["stop_loss"] = max(leg["stop_loss"], be_sl_leg1)
+                                    else:
+                                        be_sl_leg1 = leg["exec_entry_price"] - (spread_usd + 2.0 * slippage)
+                                        leg["stop_loss"] = min(leg["stop_loss"], be_sl_leg1)
+
+                        # Trigger nhồi Tầng 2 khi phá đỉnh/đáy mới
+                        if open_pos.get("pyramid_count", 0) == 1 and not open_pos.get("pending_pyramid_tier", 0):
+                            if open_pos["side"] == "BUY":
+                                if bar_close > open_pos.get("prev_highest_close", open_pos["exec_entry_price"]):
+                                    open_pos["pending_pyramid_tier"] = 2
+                                    open_pos["pending_pyramid"] = True
+                            else:
+                                if bar_close < open_pos.get("prev_lowest_close", open_pos["exec_entry_price"]):
+                                    open_pos["pending_pyramid_tier"] = 2
+                                    open_pos["pending_pyramid"] = True
 
                 open_pos["prev_highest_close"] = max(open_pos.get("prev_highest_close", open_pos["exec_entry_price"]), bar_close)
                 open_pos["prev_lowest_close"] = min(open_pos.get("prev_lowest_close", open_pos["exec_entry_price"]), bar_close)
@@ -563,13 +635,13 @@ class GoldBacktestEngine:
                             if open_pos["side"] == "BUY":
                                 chan_sl = open_pos["highest_price"] - self.chandelier_atr_mult * atr_now
                                 open_pos["stop_loss"] = max(open_pos["stop_loss"], chan_sl)
-                                if open_pos.get("pyramid_leg"):
-                                    open_pos["pyramid_leg"]["stop_loss"] = max(open_pos["pyramid_leg"]["stop_loss"], chan_sl)
+                                for leg in open_pos.get("pyramid_legs", []):
+                                    leg["stop_loss"] = max(leg["stop_loss"], chan_sl)
                             else:
                                 chan_sl = open_pos["lowest_price"] + self.chandelier_atr_mult * atr_now
                                 open_pos["stop_loss"] = min(open_pos["stop_loss"], chan_sl)
-                                if open_pos.get("pyramid_leg"):
-                                    open_pos["pyramid_leg"]["stop_loss"] = min(open_pos["pyramid_leg"]["stop_loss"], chan_sl)
+                                for leg in open_pos.get("pyramid_legs", []):
+                                    leg["stop_loss"] = min(leg["stop_loss"], chan_sl)
 
             # 5. GHI NHẬN EQUITY TẠI CUỐI NẾN (MARK-TO-MARKET)
             unrealized_pnl = 0.0
@@ -581,8 +653,7 @@ class GoldBacktestEngine:
                     unrealized_pnl = (open_pos["exec_entry_price"] - bar_close) * open_pos["units"]
                 unrealized_pnl -= open_pos["accumulated_swap_cost"]
 
-                if open_pos.get("pyramid_leg") is not None:
-                    pyr = open_pos["pyramid_leg"]
+                for pyr in open_pos.get("pyramid_legs", []):
                     if pos_side == "BUY":
                         unrealized_pnl += (bar_close - pyr["exec_entry_price"]) * pyr["units"]
                     else:
@@ -634,11 +705,11 @@ class GoldBacktestEngine:
                 net_pnl=net_pnl,
                 net_pnl_pct=(net_pnl / current_equity) * 100.0,
                 exit_reason="END_OF_DATA",
-                is_pyramid=False
+                is_pyramid=False,
+                pyramid_level=0
             ))
 
-            if open_pos.get("pyramid_leg") is not None:
-                pyr = open_pos["pyramid_leg"]
+            for pyr in open_pos.get("pyramid_legs", []):
                 pyr_gross = (
                     (exec_exit_price - pyr["exec_entry_price"]) * pyr["units"]
                     if open_pos["side"] == "BUY"
@@ -662,7 +733,8 @@ class GoldBacktestEngine:
                     net_pnl=pyr_net,
                     net_pnl_pct=(pyr_net / current_equity) * 100.0,
                     exit_reason="END_OF_DATA",
-                    is_pyramid=True
+                    is_pyramid=True,
+                    pyramid_level=pyr.get("tier", 1)
                 ))
 
             open_pos = None

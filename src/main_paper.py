@@ -68,10 +68,10 @@ class PaperTradingOrchestrator:
             symbols=self.crypto_symbols,
         )
         self.crypto_risk_manager = PortfolioRiskManager(
-            max_risk_per_trade=settings.max_account_risk_per_trade,  # 1.20% Alpha v3.6
+            max_risk_per_trade=settings.max_account_risk_per_trade,  # 1.20% Alpha v3.7
             daily_max_drawdown=settings.daily_max_drawdown,          # 4.0% Circuit Breaker
-            max_open_positions=settings.max_concurrent_trades,       # Tối đa 3 vị thế mở
-            max_directional_positions=2,                             # Tối đa 2 vị thế cùng chiều
+            max_open_positions=settings.max_concurrent_trades,       # Tối đa 4 vị thế mở
+            max_directional_positions=settings.max_directional_positions, # Tối đa 3 vị thế cùng chiều
             max_portfolio_leverage=settings.max_portfolio_leverage,  # Đòn bẩy tối đa 3.5x
             atr_multiplier_sl=3.0,
             atr_multiplier_tp=8.0,
@@ -406,9 +406,10 @@ class PaperTradingOrchestrator:
                     pnl = float(current_pos.get("profit", 0.0))
                     # Nếu có vị thế pyramid kèm theo, đóng nốt vị thế pyramid
                     tracking_st = self.gold_tracking_states.pop(ticket, {})
-                    pyr_ticket = tracking_st.get("pyramid_ticket")
-                    if pyr_ticket:
-                        await self.gold_executor.close_position(pyr_ticket)
+                    for pyr_k in ("pyramid_ticket", "pyramid_ticket_1", "pyramid_ticket_2"):
+                        pyr_tick = tracking_st.get(pyr_k)
+                        if pyr_tick:
+                            await self.gold_executor.close_position(pyr_tick)
 
                     await self.alert_bot.notify_order_closed(
                         symbol="XAUUSD",

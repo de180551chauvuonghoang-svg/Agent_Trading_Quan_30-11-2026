@@ -3,6 +3,8 @@
 Hệ sinh thái giao dịch định lượng đa tài sản, chịu lỗi cao (fault-tolerant) với kiến trúc phân tán kết hợp giữa Binance Futures Testnet/Live và MetaTrader 5 (MT5).
 
 > 📘 **Tài liệu chiến lược & kết quả kiểm nghiệm:**
+> - [Báo cáo Kiểm toán Mở rộng Alpha v3.7 (Nhồi lệnh Vàng đa tầng & Rổ 9 Coin 2022–2026)](docs/backtest_results_v37_expansion.md)
+> - [Biểu đồ Trực quan HTML Kiểm toán Alpha v3.7](reports/v37_expansion_report.html)
 > - [Kế hoạch kiến trúc hệ thống](docs/quant_trading_agent_plan.md)
 > - [Báo cáo Kiểm toán MT5 Multi-Asset & Gatekeeping Alpha v3.6 (2022–2026)](docs/backtest_results_mt5_multi_v36.md)
 > - [Báo cáo Kiểm toán Hợp nhất Toàn hệ thống (Crypto + Vàng MT5: 2022–2026)](docs/full_system_backtest_audit.md)
@@ -49,13 +51,22 @@ Hệ sinh thái giao dịch định lượng đa tài sản, chịu lỗi cao (f
   - `USDJPY`: Net PnL **-$298.27**, Profit Factor **0.89** ($< 1.10$) -> **REJECTED (BỊ LOẠI)** do chi phí swap âm và tỷ lệ false breakout cao.
   - **Quyết định Triển khai Live/Paper Trading:** Áp dụng nghiêm ngặt nguyên tắc định lượng chống hindsight: `MT5_SYMBOLS` được khóa cứng là `["XAUUSD"]`.
 
-### 1.6. Đồng Bộ Toàn Bộ Alpha v3.6 Vào Live/Paper Trading Engine
-- **Quản trị rủi ro & Scaling:** Vốn rủi ro `1.20% Equity/lệnh`, trần Leverage `3.5x`.
-- **Thực thi Breakeven & Trailing:**
-  - Tự động dời SL về `Breakeven` khi lợi nhuận đạt $\ge +1.5R$.
-  - Mở thêm lệnh nhồi `50% volume` với mã tiền định `_PYR` khi đóng nến 4H phá vỡ đỉnh/đáy mới.
-  - Kích hoạt **Chandelier Trailing Stop** (`2.0x ATR`) khóa lãi một chiều (ratchet) khi lợi nhuận $\ge +3.0R$.
-- **Hệ thống Đối soát & Cảnh báo:** `StateReconciler` và `MT5StateReconciler` nhận diện các vị thế `_PYR` không gây xung đột, thông báo đa kênh Discord/Telegram tự động.
+### 1.7. Bản Nâng Cấp Toàn Diện Alpha v3.7 (Multi-Stage Pyramids, 9-Coin Basket & Loss Post-Mortem)
+- **Nhồi lệnh Vàng đa tầng (2-Stage Pyramiding cho XAUUSD):**
+  - **Tầng 1 (khi lãi mở $\ge +1.5R$ & phá đỉnh/đáy mới):** Dời SL lệnh gốc về Breakeven (+ phí), mở thêm **50% lot gốc** (SL `2.5x ATR`).
+  - **Tầng 2 (khi lãi mở $\ge +2.5R$ & tiếp tục phá đỉnh/đáy mới):** Dời SL Tầng 1 về Breakeven, mở thêm **25% lot gốc** (SL `2.0x ATR`).
+  - **Chandelier Trailing Stop ($\ge +3.0R$):** Dời SL toàn bộ cụm lệnh theo `2.0x ATR` một chiều.
+  - **Hiệu quả định lượng:** Profit Factor tăng từ `1.64` lên `1.68`, Net Profit tăng từ `$2,081.55` lên `$2,325.83` (+11.7% Alpha boost), Max DD duy trì an toàn ở mức `15.05%` (< 18%).
+- **Kiểm định & Phê chuẩn Rổ Altcoin Mở rộng (Gatekeeping 2022–2026):**
+  - Đã kiểm tra 6 Altcoin thanh khoản cao nhất: `AVAXUSDT`, `LINKUSDT`, `DOGEUSDT`, `ADAUSDT`, `DOTUSDT`, `LTCUSDT`.
+  - **Phê duyệt (APPROVED - 4 coin):** `LINKUSDT` (PF 1.17), `DOGEUSDT` (PF 1.36), `ADAUSDT` (PF 1.29), `LTCUSDT` (PF 1.17).
+  - **Bác bỏ (REJECTED - 2 coin):** `AVAXUSDT` (PF 0.74, Net PnL -$2,306.23) và `DOTUSDT` (PF 0.81, Net PnL -$1,605.08) do bẫy whipsaw kéo dài làm suy giảm vốn. Việc loại bỏ 2 mã này đã bảo vệ danh mục khỏi -$3,911.31 sụt giảm vốn không đáng có.
+  - **Danh mục Crypto chính thức (9 coin):** `BTC`, `ETH`, `SOL`, `BNB`, `XRP`, `LINK`, `DOGE`, `ADA`, `LTC`.
+  - **Hiệu quả Hợp nhất Toàn hệ thống (9 Crypto + Vàng 2 tầng trên quỹ $15,000):** Lợi nhuận ròng **+$15,847.85 (+105.65%)**, 1,181 giao dịch, sai số đối soát tuyệt đối `Discrepancy = $0.000000`.
+- **Hệ thống Phân Tích Lệnh Thua (Loss Post-Mortem Analytics):**
+  - Tự động phân loại lệnh thua vào 5 nhóm nguyên nhân: `FALSE_BREAKOUT_WHIPSAW`, `PROFIT_GIVEBACK_PRE_BE`, `PYRAMID_PULLBACK_STOP`, `TREND_EXHAUSTION_CHOP`, `FEE_SWAP_DRAG`.
+  - Đưa ra đề xuất định lượng (Actionable Quantitative Recommendations) để tinh chỉnh thông số hệ thống.
+  - Hỗ trợ lưu trữ bài học kinh nghiệm (Lesson Notes) có xác thực PIN và xuất toàn bộ lịch sử ra file CSV chuẩn.
 
 ---
 
@@ -128,7 +139,7 @@ SQLITE_DB_PATH=data/trading_bot.db
 DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
 ```
 
-### 3.3. Chạy Toàn Bộ Unit Tests (34 Tests Độc Lập)
+### 3.3. Chạy Toàn Bộ Unit Tests (38 Tests Độc Lập — 100% PASS)
 
 ```powershell
 .\.venv\Scripts\pytest.exe -v
