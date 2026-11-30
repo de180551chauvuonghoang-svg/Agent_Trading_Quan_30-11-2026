@@ -372,9 +372,15 @@ class MultiAssetPortfolioBacktester:
 
         cagr_pct = (((final_equity / self.initial_capital) ** (1.0 / duration_years)) - 1.0) * 100.0
 
-        # Sharpe & Sortino khung 1H (1 năm = 8760 giờ)
+        # Sharpe & Sortino chuẩn hóa theo tần suất nến thực tế (1H ~ 8760, 4H ~ 2190)
         returns = equity_df["equity"].pct_change().dropna()
-        annual_factor = np.sqrt(8760)
+        if len(equity_df) > 1:
+            time_deltas = (equity_df.index[1:] - equity_df.index[:-1]).total_seconds()
+            median_step_hours = max(float(np.median(time_deltas)) / 3600.0, 1.0)
+            periods_per_year = 8760.0 / median_step_hours
+        else:
+            periods_per_year = 8760.0
+        annual_factor = np.sqrt(periods_per_year)
 
         mean_ret = returns.mean()
         std_ret = returns.std()
