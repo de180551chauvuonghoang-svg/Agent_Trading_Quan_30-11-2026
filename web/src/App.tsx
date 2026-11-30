@@ -38,6 +38,7 @@ import {
   CartesianGrid,
   Cell
 } from 'recharts';
+import { SignalRadar, SignalRadarData } from './components/SignalRadar';
 
 interface OverviewData {
   timestamp: string;
@@ -96,6 +97,8 @@ interface PositionItem {
   is_pyramided: boolean;
   pyramid_level?: number;
   chandelier_active: boolean;
+  next_milestone_label?: string;
+  next_milestone_price?: number | null;
   ticket?: number | null;
 }
 
@@ -173,6 +176,7 @@ const LOSS_CATEGORY_MAP: Record<string, { label: string; color: string; desc: st
 export default function App() {
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [positions, setPositions] = useState<PositionItem[]>([]);
+  const [signalRadar, setSignalRadar] = useState<SignalRadarData | null>(null);
   const [trades, setTrades] = useState<ClosedTradeItem[]>([]);
   const [equityHistory, setEquityHistory] = useState<any[]>([]);
   const [postMortem, setPostMortem] = useState<LossPostMortemData | null>(null);
@@ -234,8 +238,11 @@ export default function App() {
             if (data.positions) {
               setPositions(data.positions);
             }
-            if (data.recent_logs) {
-              setLogs(data.recent_logs);
+            if (data.signal_radar) {
+              setSignalRadar(data.signal_radar);
+            }
+            if (data.logs || data.recent_logs) {
+              setLogs(data.logs || data.recent_logs);
             }
           } catch (e) {
             console.error('Lỗi parse WS packet:', e);
@@ -290,6 +297,13 @@ export default function App() {
       if (eqRes.ok) {
         const d = await eqRes.json();
         setEquityHistory(d.history || []);
+      }
+
+      // Signal Radar
+      const radarRes = await fetch(`/api/signal-radar`);
+      if (radarRes.ok) {
+        const d = await radarRes.json();
+        setSignalRadar(d);
       }
 
       // Post-Mortem
@@ -587,6 +601,9 @@ export default function App() {
           </div>
         </div>
 
+        {/* 1.5. SIGNAL RADAR & DỰ BÁO TÍN HIỆU 4H */}
+        <SignalRadar data={signalRadar} countdownSec={countdownSec} />
+
         {/* 2. DUAL-DESK SPLIT VIEW (VÀNG 1 BÊN - CRYPTO 1 BÊN) */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {/* LEFT DESK: CRYPTO FUTURES (BINANCE) */}
@@ -596,7 +613,7 @@ export default function App() {
               <div className="flex items-center gap-2">
                 <div className="w-2.5 h-2.5 rounded-full bg-blue-400" />
                 <h3 className="font-bold text-sm tracking-wide text-white">CRYPTO FUTURES DESK</h3>
-                <span className="text-[10px] px-2 py-0.5 rounded bg-blue-500/10 text-blue-400 font-mono">BINANCE 9 COINS</span>
+                <span className="text-[10px] px-2 py-0.5 rounded bg-blue-500/10 text-blue-400 font-mono">BINANCE 7 COINS</span>
               </div>
 
               {/* Desk Controls & Metrics */}
@@ -646,7 +663,14 @@ export default function App() {
                   <tbody className="divide-y divide-[#1A2232]">
                     {cryptoPositions.map((pos, idx) => (
                       <tr key={idx} className="hover:bg-[#182030]/50 transition">
-                        <td className="py-2.5 font-bold font-mono text-white">{pos.symbol}</td>
+                        <td className="py-2.5 font-bold font-mono text-white">
+                          <div>{pos.symbol}</div>
+                          {pos.next_milestone_label && (
+                            <div className="text-[10px] font-normal text-blue-300/80 mt-0.5 whitespace-nowrap">
+                              {pos.next_milestone_label}
+                            </div>
+                          )}
+                        </td>
                         <td>
                           <span
                             className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
@@ -761,7 +785,14 @@ export default function App() {
                     {goldPositions.map((pos, idx) => (
                       <tr key={idx} className="hover:bg-[#182030]/50 transition">
                         <td className="py-2.5 font-mono text-slate-400">#{pos.ticket || idx + 1}</td>
-                        <td className="font-bold font-mono text-white">{pos.symbol}</td>
+                        <td className="font-bold font-mono text-white">
+                          <div>{pos.symbol}</div>
+                          {pos.next_milestone_label && (
+                            <div className="text-[10px] font-normal text-amber-300/80 mt-0.5 whitespace-nowrap">
+                              {pos.next_milestone_label}
+                            </div>
+                          )}
+                        </td>
                         <td>
                           <span
                             className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${

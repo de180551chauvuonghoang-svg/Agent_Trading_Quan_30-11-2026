@@ -41,6 +41,7 @@ class BinanceFuturesLiveIngestion:
         # Bộ đệm dữ liệu nến cho từng symbol
         self.buffer_4h: Dict[str, pd.DataFrame] = {}
         self.buffer_1d: Dict[str, pd.DataFrame] = {}
+        self.latest_prices: Dict[str, float] = {}
 
         self._running = False
         self._ws_task: Optional[asyncio.Task] = None
@@ -78,6 +79,8 @@ class BinanceFuturesLiveIngestion:
 
         df_4h = self._parse_klines(raw_4h)
         self.buffer_4h[symbol] = df_4h
+        if not df_4h.empty:
+            self.latest_prices[symbol] = float(df_4h["close"].iloc[-1])
 
         logger.info(
             f"Warm-up {symbol} hoàn tất: {len(df_1d)} nến 1D ({df_1d.index[0].strftime('%Y-%m-%d')} đến {df_1d.index[-1].strftime('%Y-%m-%d')}), "
@@ -190,6 +193,10 @@ class BinanceFuturesLiveIngestion:
                 "volume": float(k.get("v", 0.0)),
                 "is_closed": is_closed
             }
+
+            # Cập nhật giá live liên tục cho Signal Radar
+            if symbol and candle["close"] > 0:
+                self.latest_prices[symbol] = candle["close"]
 
             # Chỉ kích hoạt logic giao dịch khi NẾN ĐÓNG HOÀN TOÀN
             if is_closed:

@@ -35,6 +35,7 @@ class MT5LiveFeed:
 
         self.buffer_1d = pd.DataFrame()
         self.buffer_4h = pd.DataFrame()
+        self.latest_price: Optional[float] = None
 
         self._connected = False
         self._running = False
@@ -109,6 +110,7 @@ class MT5LiveFeed:
             # Ghi nhận timestamp của nến đang mở mới nhất
             raw_last = rates_4h[-1]
             self._last_open_bar_time = int(raw_last["time"])
+            self.latest_price = float(raw_last["close"])
 
         logger.info(
             f"Warm-up {self.symbol} hoàn tất: {len(self.buffer_1d)} nến 1D, "
@@ -151,6 +153,7 @@ class MT5LiveFeed:
                 if rates is None or len(rates) < 2:
                     continue
 
+                self.latest_price = float(rates[-1]["close"])
                 curr_open_time = int(rates[-1]["time"])
 
                 # Nếu thời điểm mở nến mới thay đổi -> Nến phía trước ĐÃ ĐÓNG HOÀN TOÀN!

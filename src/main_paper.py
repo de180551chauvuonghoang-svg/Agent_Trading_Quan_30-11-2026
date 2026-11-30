@@ -685,10 +685,59 @@ class PaperTradingOrchestrator:
                 logger.error(f"Lỗi trong vòng lặp snapshot vốn định kỳ: {e}")
                 await asyncio.sleep(60.0)
 
+    async def _update_signal_radar_once(self):
+        """Cập nhật dữ liệu Signal Radar từ bộ đệm in-memory (không gọi API mạng)."""
+        try:
+            from src.api.signal_radar import signal_radar_scanner
+
+            now_utc = datetime.now(timezone.utc)
+            is_blackout = False
+            if hasattr(self, "news_filter") and self.news_filter._events:
+                is_blackout = await self.news_filter.is_news_blackout(now_utc)
+
+            crypto_pos_list = list(self.crypto_reconciler.local_positions.values()) if hasattr(self, "crypto_reconciler") else []
+            gold_pos_list = list(self.gold_reconciler.local_positions.values()) if hasattr(self, "gold_reconciler") else []
+
+            # Tính đòn bẩy Crypto ước lượng từ vị thế local
+            crypto_lev = 0.0
+            if crypto_pos_list and hasattr(self, "crypto_risk_manager"):
+                eq = getattr(self.crypto_risk_manager, "current_equity", 7500.0) or 7500.0
+                notional = 0.0
+                for p in crypto_pos_list:
+                    sym = p.get("symbol", "")
+                    sz = abs(float(p.get("quantity", p.get("position_amt", 0.0))))
+                    px = float(self.crypto_ingestion.latest_prices.get(sym, p.get("entry_price", 0.0)))
+                    notional += sz * px
+                crypto_lev = notional / eq if eq > 0 else 0.0
+
+            signal_radar_scanner.scan_all(
+                crypto_buffers_4h=self.crypto_ingestion.buffer_4h if self.enable_crypto else {},
+                crypto_buffers_1d=self.crypto_ingestion.buffer_1d if self.enable_crypto else {},
+                crypto_prices=self.crypto_ingestion.latest_prices if self.enable_crypto else {},
+                gold_buffer_4h=self.gold_feed.buffer_4h if self.enable_gold else None,
+                gold_buffer_1d=self.gold_feed.buffer_1d if self.enable_gold else None,
+                gold_price=self.gold_feed.latest_price if self.enable_gold else None,
+                open_crypto_positions=crypto_pos_list,
+                open_gold_positions=gold_pos_list,
+                enable_crypto=self.enable_crypto,
+                enable_gold=self.enable_gold,
+                is_news_blackout=is_blackout,
+                crypto_leverage=crypto_lev,
+            )
+        except Exception as e:
+            logger.debug(f"Lỗi cập nhật Signal Radar: {e}")
+
+    async def _periodic_signal_radar_loop(self):
+        """Vòng lặp cập nhật Signal Radar mỗi 3 giây."""
+        while self._running:
+            await self._update_signal_radar_once()
+            await asyncio.sleep(3.0)
+
     async def start(self):
         """Khởi động toàn bộ luồng đa thị trường."""
         self._running = True
         await self.initialize()
+        await self._update_signal_radar_once()
 
         self._background_tasks = [
             asyncio.create_task(self._periodic_reconciliation_loop()),
@@ -696,6 +745,7 @@ class PaperTradingOrchestrator:
             asyncio.create_task(self._kill_switch_watcher_loop()),
             asyncio.create_task(self._daily_summary_loop()),
             asyncio.create_task(self._periodic_equity_snapshot_loop()),
+            asyncio.create_task(self._periodic_signal_radar_loop()),
         ]
 
         # Khởi động Web UI Control Center Server (nếu được kích hoạt)

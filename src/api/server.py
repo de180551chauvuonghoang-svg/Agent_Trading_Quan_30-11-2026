@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from src.config.settings import settings
 from src.core.logging import logger
 from src.database.sqlite_store import sqlite_store
+from src.api.signal_radar import signal_radar_scanner, compute_position_next_milestone
 
 class TradeNoteRequest(BaseModel):
     lesson_note: str
@@ -243,6 +244,19 @@ async def get_positions():
                 if initial_r > 0:
                     r_mult = (mark_p - entry_p) / initial_r if side == "BUY" else (entry_p - mark_p) / initial_r
 
+                is_be = bool(t_state.get("is_breakeven_moved", False))
+                is_pyr = bool(t_state.get("is_pyramided", False))
+                next_lbl, next_px = compute_position_next_milestone(
+                    market="CRYPTO",
+                    side=side,
+                    entry_price=entry_p,
+                    initial_r=initial_r,
+                    r_multiple=r_mult,
+                    is_breakeven=is_be,
+                    is_pyramided=is_pyr,
+                    pyramid_level=1 if is_pyr else 0,
+                )
+
                 results.append({
                     "market": "CRYPTO",
                     "symbol": sym,
@@ -253,9 +267,11 @@ async def get_positions():
                     "unrealized_pnl": round(u_pnl, 2),
                     "stop_loss": float(t_state.get("current_sl", t_state.get("initial_sl", 0.0))),
                     "r_multiple": round(r_mult, 2),
-                    "is_breakeven": bool(t_state.get("is_breakeven_moved", False)),
-                    "is_pyramided": bool(t_state.get("is_pyramided", False)),
+                    "is_breakeven": is_be,
+                    "is_pyramided": is_pyr,
                     "chandelier_active": r_mult >= settings.chandelier_r_threshold,
+                    "next_milestone_label": next_lbl,
+                    "next_milestone_price": next_px,
                     "ticket": None,
                 })
         except Exception as e:
@@ -283,6 +299,20 @@ async def get_positions():
                 comment = str(gp.get("comment", ""))
                 pyr_level = 2 if "_PYR2" in comment else (1 if ("_PYR1" in comment or "_PYR" in comment) else 0)
                 is_pyr = (pyr_level > 0) or bool(t_state.get("is_pyramided", False))
+                is_be = bool(t_state.get("is_breakeven_moved", False))
+                eff_pyr_level = max(pyr_level, 2 if t_state.get("pyramid_ticket_2") else (1 if is_pyr else 0))
+
+                next_lbl, next_px = compute_position_next_milestone(
+                    market="GOLD",
+                    side=side,
+                    entry_price=open_p,
+                    initial_r=initial_r,
+                    r_multiple=r_mult,
+                    is_breakeven=is_be,
+                    is_pyramided=is_pyr,
+                    pyramid_level=eff_pyr_level,
+                    gold_max_pyramids=settings.gold_max_pyramids,
+                )
 
                 results.append({
                     "market": "GOLD",
@@ -294,16 +324,27 @@ async def get_positions():
                     "unrealized_pnl": round(pnl, 2),
                     "stop_loss": float(gp.get("sl", t_state.get("current_sl", 0.0))),
                     "r_multiple": round(r_mult, 2),
-                    "is_breakeven": bool(t_state.get("is_breakeven_moved", False)),
+                    "is_breakeven": is_be,
                     "is_pyramided": is_pyr,
                     "pyramid_level": pyr_level,
                     "chandelier_active": r_mult >= settings.chandelier_r_threshold,
+                    "next_milestone_label": next_lbl,
+                    "next_milestone_price": next_px,
                     "ticket": ticket,
                 })
         except Exception as e:
             logger.error(f"[API] Lỗi lấy vị thế MT5: {e}")
 
     return {"positions": results}
+
+
+@app.get("/api/signal-radar")
+async def get_signal_radar():
+    """Trả về trạng thái độ sẵn sàng tín hiệu (Signal Radar) của toàn bộ 8 mã (7 Crypto + Vàng)."""
+    orch = get_orchestrator()
+    if not signal_radar_scanner.cached_items and orch and hasattr(orch, "_update_signal_radar_once"):
+        await orch._update_signal_radar_once()
+    return signal_radar_scanner.get_cached_payload()
 
 @app.get("/api/trades")
 async def get_trades(
@@ -511,6 +552,7 @@ async def websocket_live_stream(websocket: WebSocket):
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "overview": overview_data,
                 "positions": positions_data.get("positions", []),
+                "signal_radar": signal_radar_scanner.get_cached_payload(),
                 "logs": recent_logs,
             }
 

@@ -113,6 +113,10 @@ Hệ sinh thái giao dịch định lượng đa tài sản, chịu lỗi cao (f
    - **Backend FastAPI + WebSocket:** Tích hợp trực tiếp vào `src/main_paper.py`, phục vụ REST API và stream dữ liệu 2 giây/lần qua WebSocket `/ws/live`.
    - **Bảo mật:** Mọi lệnh điều khiển nhạy cảm (Đóng lệnh, Bật/tắt Auto-Entry, Kill-Switch) yêu cầu mã PIN qua header `X-Dashboard-Pin` (mặc định: `1234`).
    - **Khởi động 1-Click:** Tệp `start_dashboard.bat` tự động khởi chạy đồng bộ toàn bộ Bot + SQLite + Backend + Frontend tại `http://localhost:8000`.
+9. **Signal Radar & Entry Readiness Scanner (`src/api/signal_radar.py` & `web/src/components/SignalRadar.tsx`):**
+   - Quét thời gian thực bộ đệm nến `4H`/`1D` và giá live của toàn bộ **8 mã** (7 Crypto + `XAUUSD`) mỗi 3 giây không gây tải mạng.
+   - Tính toán `readiness_score` (0–100%), khoảng cách tới cản Donchian 20 (`%` & `ATR`), điều kiện `EMA200`, `ADX >= 20`, và kiểm tra chốt chặn danh mục (`MAX_DIRECTIONAL_POSITIONS = 2`, `News Blackout`).
+   - Phát cảnh báo Live Breakout Banner kèm đếm ngược giờ đóng nến 4H, và hiển thị dự báo mốc tiếp theo (`BE / Nhồi Tầng 1 / Nhồi Tầng 2 / Chandelier`) ngay trên từng lệnh đang mở.
 
 ---
 
@@ -154,7 +158,7 @@ SQLITE_DB_PATH=data/trading_bot.db
 DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
 ```
 
-### 3.3. Chạy Toàn Bộ Unit Tests (38 Tests Độc Lập — 100% PASS)
+### 3.3. Chạy Toàn Bộ Unit Tests (42 Tests Độc Lập — 100% PASS)
 
 ```powershell
 .\.venv\Scripts\pytest.exe -v
