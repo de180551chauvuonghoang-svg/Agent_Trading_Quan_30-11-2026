@@ -1,7 +1,7 @@
 import asyncio
 import signal
 import sys
-from datetime import datetime, timezone, time
+from datetime import datetime, timezone, time, timedelta
 from typing import Dict, Any, Optional, List
 
 import pandas as pd
@@ -566,6 +566,7 @@ class PaperTradingOrchestrator:
                 break
             except Exception as e:
                 logger.error(f"Lỗi Kill-Switch watcher: {e}")
+                await asyncio.sleep(5.0)
 
     async def _daily_summary_loop(self):
         """Báo cáo tổng kết hiệu suất 24h lúc 00:05 UTC."""
@@ -574,8 +575,8 @@ class PaperTradingOrchestrator:
                 now = datetime.now(timezone.utc)
                 target = datetime.combine(now.date(), time(0, 5, 0), tzinfo=timezone.utc)
                 if now >= target:
-                    target = target.replace(day=now.day + 1)
-                wait_sec = (target - now).total_seconds()
+                    target = target + timedelta(days=1)
+                wait_sec = max(1.0, (target - now).total_seconds())
                 await asyncio.sleep(wait_sec)
 
                 total_equity = 0.0
@@ -603,6 +604,7 @@ class PaperTradingOrchestrator:
                 break
             except Exception as e:
                 logger.error(f"Lỗi gửi báo cáo Daily Summary: {e}")
+                await asyncio.sleep(60)
 
     async def _take_equity_snapshot(self) -> None:
         """Ghi nhận snapshot vốn hợp nhất vào SQLite."""

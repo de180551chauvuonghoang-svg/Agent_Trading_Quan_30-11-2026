@@ -140,7 +140,14 @@ async def get_overview():
 
         # Daily DD từ Risk Manager
         if hasattr(orch, "crypto_risk_manager"):
-            crypto_daily_dd = round(orch.crypto_risk_manager.daily_metrics.daily_drawdown_pct * 100.0, 2)
+            try:
+                rm = orch.crypto_risk_manager
+                starting_eq = getattr(rm, "_daily_starting_equity", 10000.0)
+                realized_pnl = getattr(rm, "_daily_realized_pnl", 0.0)
+                dd = max(0.0, -realized_pnl / max(1.0, starting_eq))
+                crypto_daily_dd = round(dd * 100.0, 2)
+            except Exception as e:
+                logger.warning(f"[API] Lỗi tính Daily Drawdown: {e}")
 
     total_equity = round(crypto_equity + gold_equity, 2)
     total_unrealized = round(crypto_unrealized + gold_unrealized, 2)
