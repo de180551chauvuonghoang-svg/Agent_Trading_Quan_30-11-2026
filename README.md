@@ -1,72 +1,84 @@
-# Quant Trading Agent (Crypto & Vàng - XAU/USD) v2.0
+# Quant Trading Agent (Crypto & Forex/Gold MT5) v2.0
 
-Hệ sinh thái giao dịch định lượng đa tài sản, chịu lỗi cao (fault-tolerant) và phân tán (distributed hybrid architecture).
+Hệ sinh thái giao dịch định lượng đa tài sản, chịu lỗi cao (fault-tolerant) với kiến trúc phân tán kết hợp giữa Binance Futures Testnet/Live và MetaTrader 5 (MT5).
 
-> 📘 **Bản kế hoạch kiến trúc chi tiết v2.0**: Xem đầy đủ tại [docs/quant_trading_agent_plan.md](docs/quant_trading_agent_plan.md).
-
----
-
-## 1. Kiến Trúc Phân Tách Hệ Điều Hành
-
-- **Linux Core Engine (Ubuntu LTS):**
-  - Chạy toàn bộ Data Ingestion (Crypto WebSocket, Hard News Filter).
-  - Thuật toán định lượng (VectorBT & NautilusTrader backtest model).
-  - Risk Management & Correlation Guard.
-  - State Reconciliation Loop & Deterministic Idempotency (`client_order_id`).
-  - Redis In-Memory Bus, TimescaleDB, Telegram Bot & Soft LLM Worker.
-- **Windows MT5 Execution Bridge (Windows Server):**
-  - Microservice độc lập kết nối trực tiếp với MetaTrader 5 Terminal.
-  - Stream tick Bid/Ask của XAU/USD sang Linux Core qua ZeroMQ PUB.
-  - Nhận lệnh thực thi (`OrderSend`, `OrderModify`, `OrderClose`) từ Linux Core qua ZeroMQ REQ.
-  - Kết nối bảo mật giữa 2 node thông qua VPN nội bộ (Tailscale/WireGuard).
+> 📘 **Tài liệu chiến lược & kết quả kiểm nghiệm:**
+> - [Kế hoạch kiến trúc hệ thống](docs/quant_trading_agent_plan.md)
+> - [Báo cáo so sánh Alpha v3.0 (1H) vs Alpha v3.5 (4H Multi-Asset)](docs/compare_v3_vs_v35.md)
 
 ---
 
-## 2. Quy Trình Backtest 2 Bước (Two-Tier Backtesting)
-1. **VectorBT PRO:** Quét không gian tham số và sàng lọc ý tưởng chiến lược nhanh (vectorized).
-2. **NautilusTrader (Event-Driven):** Mô phỏng vi cấu trúc thực tế với dữ liệu Tick Bid/Ask (Dukascopy cho XAU/USD), tính toán chính xác giãn spread lúc tin đỏ, phí Maker/Taker, Funding Rate chu kỳ 8h và trượt giá.
+## 1. Chiến Lược Lõi: Alpha v3.5 (4H Multi-Asset Portfolio)
+
+- **Danh mục 5 cặp thanh khoản cao nhất Binance Futures:** `BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `BNBUSDT`, `XRPUSDT`.
+- **Khung thời gian:** `4H` (tín hiệu chỉ kích hoạt khi nến 4H đóng hoàn toàn `is_closed=True`).
+- **Logic vào lệnh (Option B - Donchian Trend Following):**
+  - **Kênh Donchian (20/10):** Vào lệnh khi giá phá đỉnh 20 nến (Long) hoặc thủng đáy 20 nến (Short). Thoát lệnh khi chạm kênh thoát 10 nến.
+  - **Macro Trend Filter:** Chỉ Long khi `Close > Daily EMA 200` (`shift(1)` chống Look-Ahead Bias). Chỉ Short khi `Close < Daily EMA 200`.
+  - **Regime Filter:** Chỉ mở lệnh khi `ADX(14) >= 20.0` (thị trường có xu hướng mạnh, tránh sideway cắt lỗ liên tục).
+- **Quản trị rủi ro danh mục (`src/risk/portfolio_risk_manager.py`):**
+  - **Risk/Trade:** Cố định `0.75% Equity` tính theo khoảng cách Stop Loss `3.0x ATR`.
+  - **Max Open Positions:** Tối đa `3` vị thế mở đồng thời trên toàn danh mục.
+  - **Directional Cap:** Tối đa `2` vị thế cùng một chiều (Long hoặc Short) để triệt tiêu rủi ro tương quan sập chùm.
+  - **Max Portfolio Leverage:** Tổng Notional `<= 2.5x Equity`.
+  - **Daily Circuit Breaker:** Tự động khóa mở lệnh 24h khi chạm ngưỡng lỗ `4.0%` trong ngày.
 
 ---
 
-## 3. Lộ Trình Triển Khai Cuốn Chiếu (Single-Market MVP)
-- **Phase 1 – 3:** Hoàn thiện và chạy thực chiến có lợi nhuận trên **thị trường Crypto** (thuần Linux).
-- **Phase 4 – 6:** Mở rộng tích hợp **Windows MT5 Bridge** và chiến lược giao dịch Vàng (XAU/USD).
+## 2. Các Module Đã Triển Khai (Phase 2 - Paper Trading 24/7)
+
+1. **Crypto WebSocket Live Ingestion (`src/data_ingestion/crypto_ws.py`):**
+   - Lắng nghe luồng kết hợp (Combined Stream) 4H cho cả 5 đồng coin trên Binance Futures Testnet / Live.
+   - Cơ chế Cold Start: Tự động tải trước 250 nến 1D (tính Daily EMA 200) và 120 nến 4H nạp vào bộ đệm In-Memory.
+   - Tự động kết nối lại (Auto-Reconnect) với Exponential Backoff.
+2. **Hard News Filter (`src/data_ingestion/news_filter.py`):**
+   - Tự động nạp lịch kinh tế công khai từ ForexFactory JSON.
+   - Khóa mở vị thế mới trước tin đỏ USD 30 phút và sau tin 15 phút.
+3. **Binance Futures Executor (`src/execution/binance_executor.py`):**
+   - Ký xác thực HMAC-SHA256, tự động gán `newClientOrderId` tiền định theo khung 4H (Idempotent 100%).
+   - Tự động gửi lệnh bảo vệ `STOP_MARKET` (`closePosition=True`) ngay khi mở lệnh.
+   - Tích hợp Kill-Switch khẩn cấp quét sạch vị thế thị trường.
+4. **State Reconciler (`src/execution/reconciler.py`):**
+   - Coi Binance Futures là nguồn chân lý duy nhất (Single Source of Truth - SSOT).
+   - Tự động chạy định kỳ 60s và lúc khởi động để phát hiện: **Orphan Position**, **Ghost Position**, **Missing Stop Loss**.
+5. **Alert Bot Đa Kênh (`src/notifications/alert_bot.py` & `discord_notifier.py`):**
+   - Báo cáo thời gian thực qua Discord Webhook & Telegram Bot.
+6. **MT5 Direct Connection Bridge:**
+   - Tích hợp trực tiếp thư viện `MetaTrader5` trên Windows, sẵn sàng kết nối tài khoản demo `MetaQuotes-Demo`.
 
 ---
 
-## 4. Cấu Trúc Thư Mục Dự Án
+## 3. Cài Đặt & Sử Dụng
 
-```text
-AgentTradingBot/
-├── config/
-│   ├── settings.py           # Cấu hình Pydantic Settings
-│   └── .env.example          # Mẫu biến môi trường
-├── docs/
-│   └── quant_trading_agent_plan.md # Bản đặc tả kiến trúc chi tiết
-├── src/
-│   ├── agents/               # Data, Strategy, Risk, Execution Agents
-│   ├── connectors/           # Crypto (CCXT) & Gold (MT5 Bridge Client)
-│   ├── backtest/             # VectorBT & NautilusTrader simulation
-│   └── utils/                # Logger, helpers, notification
-├── main.py                   # Điểm khởi chạy hệ thống
-├── requirements.txt          # Thư viện phụ thuộc
-└── README.md
+### 3.1. Cài đặt môi trường
+
+Sử dụng `uv` (khuyên dùng) hoặc `pip`:
+
+```powershell
+# Tạo môi trường ảo và cài đặt thư viện
+uv venv
+.\.venv\Scripts\activate
+uv pip install -e ".[dev,quant,mt5]"
 ```
 
----
+### 3.2. Cấu hình file `.env`
 
-## 5. Bắt Đầu Nhanh
-1. Cài đặt môi trường ảo:
-   ```bash
-   python -m venv venv
-   source venv/bin/activate  # Trên Linux
-   # hoặc .\venv\Scripts\activate trên Windows
-   ```
-2. Cài đặt thư viện:
-   ```bash
-   pip install -r requirements.txt
-   ```
-3. Cấu hình file môi trường:
-   ```bash
-   cp config/.env.example config/.env
-   ```
+Sao chép `.env.example` thành `.env` và điền các khóa API:
+- `CRYPTO_API_KEY` & `CRYPTO_API_SECRET`: API Key Binance Futures Testnet (hoặc Live).
+- `DISCORD_WEBHOOK_URL`: Webhook nhận thông báo giao dịch.
+- `GROQ_API_KEY`: Groq API Key cho AI Macro analysis.
+- `MT5_ACCOUNT`, `MT5_PASSWORD`, `MT5_SERVER`, `MT5_PATH`: Thông tin kết nối tài khoản MetaTrader 5.
+
+### 3.3. Chạy Unit Tests
+
+Toàn bộ 12 unit tests kiểm tra kế toán, đối soát trạng thái, idempotency và bộ lọc tin:
+
+```powershell
+.\.venv\Scripts\pytest.exe -v
+```
+
+### 3.4. Khởi chạy Paper Trading 24/7
+
+```powershell
+.\.venv\Scripts\python.exe src/main_paper.py
+```

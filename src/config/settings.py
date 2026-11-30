@@ -32,6 +32,20 @@ class Settings(BaseSettings):
     crypto_api_key: str = Field(default="")
     crypto_api_secret: str = Field(default="")
     crypto_testnet: bool = Field(default=True)
+    trading_mode: str = Field(default="testnet", description="testnet hoặc live")
+
+    # Endpoints Binance Futures
+    binance_fapi_live_url: str = Field(default="https://fapi.binance.com")
+    binance_fapi_testnet_url: str = Field(default="https://testnet.binancefuture.com")
+    binance_ws_live_url: str = Field(default="wss://fstream.binance.com")
+    binance_ws_testnet_url: str = Field(default="wss://stream.binancefuture.com")
+
+    # Alpha v3.5 Portfolio Configuration
+    portfolio_symbols: list[str] = Field(
+        default=["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"],
+        description="5 cặp tài sản trong danh mục chính thức"
+    )
+    portfolio_timeframe: str = Field(default="4h", description="Khung thời gian giao dịch chính")
 
     # Hard News Filter (ForexFactory Public JSON)
     forexfactory_calendar_url: str = Field(
@@ -48,10 +62,16 @@ class Settings(BaseSettings):
     max_concurrent_trades: int = Field(default=3)
     state_reconciliation_interval_sec: int = Field(default=30)
 
-    # MT5 Execution Bridge (Windows Node - Cho Phase 4)
+    # MT5 Execution Bridge (Windows Node)
     mt5_bridge_tick_sub_endpoint: str = Field(default="tcp://127.0.0.1:5556", description="ZeroMQ PUB/SUB stream tick")
     mt5_bridge_order_rest_url: str = Field(default="http://127.0.0.1:8000", description="FastAPI REST endpoint gửi lệnh")
     mt5_bridge_auth_token: str = Field(default="")
+
+    # MT5 Direct Connection Credentials
+    mt5_account: Optional[int] = Field(default=None, description="MT5 Account Number / Login")
+    mt5_password: Optional[str] = Field(default=None, description="MT5 Account Password")
+    mt5_server: Optional[str] = Field(default="MetaQuotes-Demo", description="MT5 Server Name")
+    mt5_path: Optional[str] = Field(default="C:/Program Files/MetaTrader 5/terminal64.exe", description="Đường dẫn file terminal64.exe")
 
     # Macro LLM (Soft Filter)
     gemini_api_key: Optional[str] = Field(default="", description="Google AI Studio API Key")

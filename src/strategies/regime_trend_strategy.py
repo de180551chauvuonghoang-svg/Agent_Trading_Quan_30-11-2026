@@ -73,20 +73,23 @@ class RegimeTrendStrategy:
 
         # Tính toán Macro Trend Filter trên nến ngày (1D) nếu được bật
         if self.params.use_macro_filter:
-            daily_df = data.resample("1D").agg({
-                "open": "first",
-                "high": "max",
-                "low": "min",
-                "close": "last"
-            }).dropna()
-            
-            # Tính Daily EMA 200
-            daily_ema = daily_df["close"].ewm(span=self.params.macro_ema_period, adjust=False).mean()
-            # QUAN TRỌNG: Shift 1 ngày để chống Look-Ahead Bias (nến ngày hôm nay chưa đóng không được nhìn thấy)
-            daily_ema_shifted = daily_ema.shift(1)
-            
-            # Reindex về khung resampled (4H) và forward-fill
-            resampled["macro_daily_ema"] = daily_ema_shifted.reindex(resampled.index, method="ffill")
+            if "macro_daily_ema" in data.columns and not data["macro_daily_ema"].isna().all():
+                resampled["macro_daily_ema"] = data["macro_daily_ema"].reindex(resampled.index, method="ffill")
+            else:
+                daily_df = data.resample("1D").agg({
+                    "open": "first",
+                    "high": "max",
+                    "low": "min",
+                    "close": "last"
+                }).dropna()
+                
+                # Tính Daily EMA 200
+                daily_ema = daily_df["close"].ewm(span=self.params.macro_ema_period, adjust=False).mean()
+                # QUAN TRỌNG: Shift 1 ngày để chống Look-Ahead Bias (nến ngày hôm nay chưa đóng không được nhìn thấy)
+                daily_ema_shifted = daily_ema.shift(1)
+                
+                # Reindex về khung resampled (4H) và forward-fill
+                resampled["macro_daily_ema"] = daily_ema_shifted.reindex(resampled.index, method="ffill")
         else:
             resampled["macro_daily_ema"] = np.nan
 
