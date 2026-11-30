@@ -4,7 +4,7 @@
   "version": "3.6.0",
   "type": "module",
   "scripts": {
-    "dev": "concurrently \"..\\.venv\\Scripts\\python.exe -m uvicorn src.api.server:app --port 8000 --reload\" \"vite --port 5173\"",
+    "dev": "concurrently -n \"BOT+API,WEB_HMR\" -c \"cyan,green\" \"..\\.venv\\Scripts\\python.exe ..\\scripts\\dev_runner.py\" \"vite --port 5173\"",
     "dev:ui": "vite --port 5173",
     "build": "tsc && vite build",
     "preview": "vite preview"

@@ -177,9 +177,8 @@ Cách 2: Khởi chạy trực tiếp từ dòng lệnh Python:
 .\.venv\Scripts\python.exe -m src.main_paper
 ```
 
-Cách 3: Chạy chế độ phát triển Frontend (Hot-Reload HMR):
+Cách 3: Chạy chế độ **Live Hot-Reload Dev Mode** (Tự động cập nhật Web & Bot khi sửa code, không cần chạy lại `.bat`):
 ```powershell
-cd web
-npm run dev
+.\start_dev.bat
 ```
-*(Chạy song song FastAPI backend tại port 8000 và Vite dev server tại `http://localhost:5173` qua `concurrently`)*
+*(Tự động chạy song song Bot + FastAPI Backend Auto-Reload via `scripts/dev_runner.py` và Vite HMR tại `http://localhost:5173`. Mọi chỉnh sửa ở `web/src/` hay `src/` sẽ tự động cập nhật real-time!)*
