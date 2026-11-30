@@ -155,8 +155,12 @@ class PortfolioRiskManager:
         if position_units * current_price > max_single_notional:
             position_units = max_single_notional / current_price
 
-        # 7. Portfolio Heat / Max Total Leverage (Tổng Notional <= 2.5x Equity)
-        current_total_notional = sum(pos["units"] * pos.get("current_price", pos["entry_price"]) for pos in open_positions.values())
+        # 7. Portfolio Heat / Max Total Leverage (Tổng Notional <= 2.5x - 3.5x Equity)
+        current_total_notional = sum(
+            (pos.get("units", 0.0) + (pos["pyramid_leg"].get("units", 0.0) if pos.get("pyramid_leg") else 0.0))
+            * pos.get("current_price", pos.get("entry_price", 0.0))
+            for pos in open_positions.values()
+        )
         proposed_total_notional = current_total_notional + (position_units * current_price)
         max_portfolio_notional = account_equity * self.max_portfolio_leverage
 

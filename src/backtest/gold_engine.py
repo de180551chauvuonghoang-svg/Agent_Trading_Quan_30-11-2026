@@ -22,6 +22,7 @@ class GoldTradeRecord:
     net_pnl: float
     net_pnl_pct: float
     exit_reason: str
+    is_pyramid: bool = False
 
 @dataclass
 class GoldBacktestMetrics:
@@ -44,6 +45,7 @@ class GoldBacktestMetrics:
     total_spread_cost: float
     total_slippage_cost: float
     total_swap_cost: float
+    pyramid_trades_count: int = 0
 
 class GoldBacktestEngine:
     """
@@ -57,7 +59,8 @@ class GoldBacktestEngine:
         * Long Swap: -$15.0 / lot / đêm.
         * Short Swap: +$2.0 / lot / đêm.
         * Triple Swap: Nhân 3 lần vào thứ Tư (Wednesday rollover).
-    - Quản lý vốn Fixed Fractional: Risk 0.75% - 1.0% Equity theo ATR Stop Loss.
+    - Quản lý vốn Fixed Fractional: Risk 0.75% - 1.20% Equity theo ATR Stop Loss.
+    - Hỗ trợ Alpha v3.6 Upgrades (Breakeven + Risk-Free Pyramiding + Chandelier Trailing Stop).
     - Kế toán bảo toàn vốn tuyệt đối (Sai số $0.000000):
       Final Equity == Initial Capital + Sum(Trade Net PnL).
     - Tất toán vị thế cuối kỳ: END_OF_DATA đảm bảo không bỏ sót lệnh mở.
@@ -76,6 +79,13 @@ class GoldBacktestEngine:
         risk_per_trade: float = 0.0075,       # 0.75% Equity / lệnh
         min_lots: float = 0.01,
         max_lots: float = 5.0,
+        enable_pyramiding: bool = False,
+        enable_chandelier: bool = False,
+        pyramid_r_threshold: float = 1.5,
+        pyramid_size_mult: float = 0.5,
+        pyramid_atr_sl_mult: float = 2.5,
+        chandelier_r_threshold: float = 3.0,
+        chandelier_atr_mult: float = 2.0,
     ):
         self.initial_capital = initial_capital
         self.contract_size = contract_size
@@ -88,6 +98,13 @@ class GoldBacktestEngine:
         self.risk_per_trade = risk_per_trade
         self.min_lots = min_lots
         self.max_lots = max_lots
+        self.enable_pyramiding = enable_pyramiding
+        self.enable_chandelier = enable_chandelier
+        self.pyramid_r_threshold = pyramid_r_threshold
+        self.pyramid_size_mult = pyramid_size_mult
+        self.pyramid_atr_sl_mult = pyramid_atr_sl_mult
+        self.chandelier_r_threshold = chandelier_r_threshold
+        self.chandelier_atr_mult = chandelier_atr_mult
 
     def calculate_lot_size(
         self,
@@ -101,13 +118,11 @@ class GoldBacktestEngine:
             return self.min_lots
 
         risk_amount = equity * self.risk_per_trade
-        # Giá trị 1 pip/point: sl_distance * contract_size ($/lot)
         risk_per_lot = sl_distance * self.contract_size
         if risk_per_lot <= 0:
             return self.min_lots
 
         raw_lots = risk_amount / risk_per_lot
-        # Làm tròn xuống bước 0.01 lot để không bao giờ vượt quá rủi ro cho phép
         lots = np.floor(raw_lots * 100.0) / 100.0
         return float(np.clip(lots, self.min_lots, self.max_lots))
 
@@ -139,11 +154,9 @@ class GoldBacktestEngine:
         equity_records = []
 
         current_equity = self.initial_capital
-        cash = self.initial_capital
 
-        # Trạng thái vị thế đang mở (chỉ tối đa 1 vị thế mở đồng thời cho Vàng)
+        # Trạng thái vị thế đang mở
         open_pos: Optional[Dict[str, Any]] = None
-        last_swap_date: Optional[datetime.date] = None
 
         timestamps = data.index
 
@@ -158,14 +171,12 @@ class GoldBacktestEngine:
             # 1. TÍNH PHÍ QUA ĐÊM (OVERNIGHT SWAP) TẠI 22:00 UTC
             if open_pos is not None and i > 0:
                 prev_ts = timestamps[i - 1]
-                # Kiểm tra xem có mốc 22:00 UTC nào nằm trong khoảng (prev_ts, ts] không
                 rollover_dt = datetime(
                     prev_ts.year, prev_ts.month, prev_ts.day,
                     self.rollover_hour_utc, 0, 0,
                     tzinfo=timezone.utc
                 )
                 if prev_ts < rollover_dt <= ts:
-                    # Kiểm tra Triple Swap vào thứ Tư (Wednesday = 2, tính phí x3 cho cuối tuần)
                     is_triple = (rollover_dt.weekday() == 2)
                     mult = 3.0 if is_triple else 1.0
 
@@ -173,9 +184,13 @@ class GoldBacktestEngine:
                         self.long_swap_per_lot if open_pos["side"] == "BUY"
                         else self.short_swap_per_lot
                     )
-                    # swap_rate âm là phí phải trả, dương là lãi nhận được
-                    nightly_swap_cost = -1.0 * (swap_rate * open_pos["lots"] * mult)
-                    open_pos["accumulated_swap_cost"] += nightly_swap_cost
+                    nightly_swap_orig = -1.0 * (swap_rate * open_pos["lots"] * mult)
+                    open_pos["accumulated_swap_cost"] += nightly_swap_orig
+
+                    if open_pos.get("pyramid_leg") is not None:
+                        pyr = open_pos["pyramid_leg"]
+                        nightly_swap_pyr = -1.0 * (swap_rate * pyr["lots"] * mult)
+                        pyr["accumulated_swap_cost"] += nightly_swap_pyr
 
             # 2. KIỂM TRA STOP LOSS / TAKE PROFIT NỘI BỘ TRONG NẾN
             if open_pos is not None:
@@ -186,6 +201,7 @@ class GoldBacktestEngine:
                 exit_price = 0.0
                 exit_reason = ""
 
+                # Kiểm tra SL/TP vị thế gốc
                 if pos_side == "BUY":
                     if bar_low <= pos_sl:
                         exit_triggered = True
@@ -205,11 +221,59 @@ class GoldBacktestEngine:
                         exit_price = pos_tp
                         exit_reason = "TAKE_PROFIT"
 
+                # Thoát pyramid leg riêng lẻ nếu chỉ chạm SL của pyramid mà không chạm SL gốc
+                pyr = open_pos.get("pyramid_leg")
+                if pyr is not None and not exit_triggered:
+                    pyr_sl = pyr["stop_loss"]
+                    pyr_exit = False
+                    pyr_exit_price = 0.0
+                    if pos_side == "BUY" and bar_low <= pyr_sl:
+                        pyr_exit = True
+                        pyr_exit_price = pyr_sl
+                    elif pos_side == "SELL" and bar_high >= pyr_sl:
+                        pyr_exit = True
+                        pyr_exit_price = pyr_sl
+
+                    if pyr_exit:
+                        spread_usd = self.get_effective_spread(row, ts)
+                        slippage = self.slippage_usd
+                        if pos_side == "BUY":
+                            exec_pyr_exit = pyr_exit_price - slippage
+                        else:
+                            exec_pyr_exit = pyr_exit_price + spread_usd + slippage
+
+                        pyr_gross = (
+                            (exec_pyr_exit - pyr["exec_entry_price"]) * pyr["units"]
+                            if pos_side == "BUY"
+                            else (pyr["exec_entry_price"] - exec_pyr_exit) * pyr["units"]
+                        )
+                        pyr_net = pyr_gross - pyr["accumulated_swap_cost"]
+                        current_equity += pyr_net
+
+                        trades.append(GoldTradeRecord(
+                            entry_time=pyr["entry_time"],
+                            exit_time=ts,
+                            symbol="XAUUSD",
+                            side=pos_side,
+                            entry_price=pyr["exec_entry_price"],
+                            exit_price=exec_pyr_exit,
+                            lots=pyr["lots"],
+                            units=pyr["units"],
+                            gross_pnl=pyr_gross + pyr["entry_spread_cost"] + pyr["entry_slippage_cost"],
+                            spread_cost=pyr["entry_spread_cost"] + (spread_usd * pyr["units"] if pos_side == "SELL" else 0.0),
+                            slippage_cost=pyr["entry_slippage_cost"] + (slippage * pyr["units"]),
+                            swap_cost=pyr["accumulated_swap_cost"],
+                            net_pnl=pyr_net,
+                            net_pnl_pct=(pyr_net / current_equity) * 100.0,
+                            exit_reason="PYRAMID_STOP_LOSS",
+                            is_pyramid=True
+                        ))
+                        open_pos["pyramid_leg"] = None
+
+                # Nếu vị thế gốc thoát -> Đóng cả vị thế gốc và pyramid leg (nếu còn)
                 if exit_triggered:
                     spread_usd = self.get_effective_spread(row, ts)
                     slippage = self.slippage_usd
-                    # Với lệnh BUY: đóng bằng cách Bán ở Bid = exit_price - slippage
-                    # Với lệnh SELL: đóng bằng cách Mua ở Ask = exit_price + spread + slippage
                     if pos_side == "BUY":
                         exec_exit_price = exit_price - slippage
                     else:
@@ -221,8 +285,6 @@ class GoldBacktestEngine:
                         else (open_pos["exec_entry_price"] - exec_exit_price) * open_pos["units"]
                     )
                     net_pnl = gross_pnl - open_pos["accumulated_swap_cost"]
-                    cash += (open_pos["exec_entry_price"] * open_pos["units"] if pos_side == "SELL" else 0.0) # Logic cân đối
-                    # Kế toán chuẩn hóa: cash kết thúc = cash trước lệnh + net_pnl
                     current_equity += net_pnl
 
                     trades.append(GoldTradeRecord(
@@ -241,11 +303,40 @@ class GoldBacktestEngine:
                         net_pnl=net_pnl,
                         net_pnl_pct=(net_pnl / current_equity) * 100.0,
                         exit_reason=exit_reason,
+                        is_pyramid=False
                     ))
+
+                    if open_pos.get("pyramid_leg") is not None:
+                        pyr = open_pos["pyramid_leg"]
+                        pyr_gross = (
+                            (exec_exit_price - pyr["exec_entry_price"]) * pyr["units"]
+                            if pos_side == "BUY"
+                            else (pyr["exec_entry_price"] - exec_exit_price) * pyr["units"]
+                        )
+                        pyr_net = pyr_gross - pyr["accumulated_swap_cost"]
+                        current_equity += pyr_net
+                        trades.append(GoldTradeRecord(
+                            entry_time=pyr["entry_time"],
+                            exit_time=ts,
+                            symbol="XAUUSD",
+                            side=pos_side,
+                            entry_price=pyr["exec_entry_price"],
+                            exit_price=exec_exit_price,
+                            lots=pyr["lots"],
+                            units=pyr["units"],
+                            gross_pnl=pyr_gross + pyr["entry_spread_cost"] + pyr["entry_slippage_cost"],
+                            spread_cost=pyr["entry_spread_cost"] + (spread_usd * pyr["units"] if pos_side == "SELL" else 0.0),
+                            slippage_cost=pyr["entry_slippage_cost"] + (slippage * pyr["units"]),
+                            swap_cost=pyr["accumulated_swap_cost"],
+                            net_pnl=pyr_net,
+                            net_pnl_pct=(pyr_net / current_equity) * 100.0,
+                            exit_reason=exit_reason,
+                            is_pyramid=True
+                        ))
+
                     open_pos = None
 
             # 3. KIỂM TRA TÍN HIỆU TỪ NẾN TRƯỚC ĐÓ (t-1)
-            # Khử Look-Ahead Bias: Tín hiệu sinh ở index i-1 (nến đóng), thực thi tại bar_open của nến i
             if i > 0:
                 prev_ts = timestamps[i - 1]
                 if prev_ts in signals_df.index:
@@ -255,7 +346,7 @@ class GoldBacktestEngine:
                     exit_short = bool(prev_signal.get("exit_short", False))
                     atr_val = float(prev_signal.get("atr", 0.0))
 
-                    # 3.1. Xử lý THOÁT LỆNH THEO TÍN HIỆU CHIẾN LƯỢC (SIGNAL_EXIT / SESSION_CLOSE)
+                    # 3.1. THOÁT LỆNH THEO TÍN HIỆU CHIẾN LƯỢC (SIGNAL_EXIT / SESSION_CLOSE)
                     if open_pos is not None:
                         should_exit = False
                         reason = ""
@@ -265,7 +356,6 @@ class GoldBacktestEngine:
                         elif open_pos["side"] == "SELL" and exit_short:
                             should_exit = True
                             reason = "SIGNAL_EXIT"
-                        # Kiểm tra đóng phiên tránh swap (Session Close lúc 21:00 UTC nếu chiến lược yêu cầu)
                         elif prev_signal.get("session_close", False):
                             should_exit = True
                             reason = "SESSION_CLOSE"
@@ -301,25 +391,83 @@ class GoldBacktestEngine:
                                 net_pnl=net_pnl,
                                 net_pnl_pct=(net_pnl / current_equity) * 100.0,
                                 exit_reason=reason,
+                                is_pyramid=False
                             ))
+
+                            if open_pos.get("pyramid_leg") is not None:
+                                pyr = open_pos["pyramid_leg"]
+                                pyr_gross = (
+                                    (exec_exit_price - pyr["exec_entry_price"]) * pyr["units"]
+                                    if open_pos["side"] == "BUY"
+                                    else (pyr["exec_entry_price"] - exec_exit_price) * pyr["units"]
+                                )
+                                pyr_net = pyr_gross - pyr["accumulated_swap_cost"]
+                                current_equity += pyr_net
+                                trades.append(GoldTradeRecord(
+                                    entry_time=pyr["entry_time"],
+                                    exit_time=ts,
+                                    symbol="XAUUSD",
+                                    side=open_pos["side"],
+                                    entry_price=pyr["exec_entry_price"],
+                                    exit_price=exec_exit_price,
+                                    lots=pyr["lots"],
+                                    units=pyr["units"],
+                                    gross_pnl=pyr_gross + pyr["entry_spread_cost"] + pyr["entry_slippage_cost"],
+                                    spread_cost=pyr["entry_spread_cost"] + (spread_usd * pyr["units"] if open_pos["side"] == "SELL" else 0.0),
+                                    slippage_cost=pyr["entry_slippage_cost"] + (slippage * pyr["units"]),
+                                    swap_cost=pyr["accumulated_swap_cost"],
+                                    net_pnl=pyr_net,
+                                    net_pnl_pct=(pyr_net / current_equity) * 100.0,
+                                    exit_reason=reason,
+                                    is_pyramid=True
+                                ))
+
                             open_pos = None
 
-                    # 3.2. Xử lý VÀO LỆNH MỚI (ENTRY SIGNAL)
+                    # 3.2. KHỚP LỆNH PYRAMID PENDING (Tại Open nến i)
+                    if open_pos is not None and open_pos.get("pending_pyramid") and open_pos.get("pyramid_leg") is None:
+                        spread_usd = self.get_effective_spread(row, ts)
+                        slippage = self.slippage_usd
+                        pyr_lots = max(round(open_pos["lots"] * self.pyramid_size_mult, 2), self.min_lots)
+                        pyr_units = pyr_lots * self.contract_size
+
+                        if open_pos["side"] == "BUY":
+                            pyr_exec = bar_open + spread_usd + slippage
+                            pyr_sl = pyr_exec - self.pyramid_atr_sl_mult * atr_val
+                            pyr_spread = spread_usd * pyr_units
+                            pyr_slip = slippage * pyr_units
+                        else:
+                            pyr_exec = bar_open - slippage
+                            pyr_sl = pyr_exec + self.pyramid_atr_sl_mult * atr_val
+                            pyr_spread = 0.0
+                            pyr_slip = slippage * pyr_units
+
+                        open_pos["pyramid_leg"] = {
+                            "entry_time": ts,
+                            "exec_entry_price": pyr_exec,
+                            "lots": pyr_lots,
+                            "units": pyr_units,
+                            "stop_loss": pyr_sl,
+                            "entry_spread_cost": pyr_spread,
+                            "entry_slippage_cost": pyr_slip,
+                            "accumulated_swap_cost": 0.0,
+                        }
+                        open_pos["pyramid_count"] = 1
+                        open_pos["pending_pyramid"] = False
+
+                    # 3.3. XỬ LÝ VÀO LỆNH GỐC MỚI (ENTRY SIGNAL)
                     if open_pos is None and sig in ("BUY", "SELL"):
                         spread_usd = self.get_effective_spread(row, ts)
                         slippage = self.slippage_usd
 
-                        # Điểm vào thực tế có tính Bid/Ask spread + slippage
                         if sig == "BUY":
-                            # Mua ở Ask = Bid (Open) + Spread + Slippage
                             exec_entry_price = bar_open + spread_usd + slippage
                             sl_multiplier = float(prev_signal.get("sl_multiplier", 3.0))
                             sl_dist = (atr_val * sl_multiplier) if atr_val > 0 else (exec_entry_price * 0.01)
                             stop_loss = exec_entry_price - sl_dist
                             tp_multiplier = float(prev_signal.get("tp_multiplier", 0.0))
                             take_profit = (exec_entry_price + (atr_val * tp_multiplier)) if tp_multiplier > 0 else 0.0
-                        else:  # SELL
-                            # Bán ở Bid = Open - Slippage
+                        else:
                             exec_entry_price = bar_open - slippage
                             sl_multiplier = float(prev_signal.get("sl_multiplier", 3.0))
                             sl_dist = (atr_val * sl_multiplier) if atr_val > 0 else (exec_entry_price * 0.01)
@@ -346,18 +494,100 @@ class GoldBacktestEngine:
                             "entry_spread_cost": entry_spread_cost,
                             "entry_slippage_cost": entry_slippage_cost,
                             "accumulated_swap_cost": 0.0,
+                            "initial_risk_dist": sl_dist,
+                            "highest_price": bar_open,
+                            "lowest_price": bar_open,
+                            "prev_highest_close": bar_open,
+                            "prev_lowest_close": bar_open,
+                            "is_breakeven_moved": False,
+                            "is_chandelier_active": False,
+                            "pyramid_leg": None,
+                            "pyramid_count": 0,
+                            "pending_pyramid": False,
                         }
 
-            # 4. GHI NHẬN EQUITY TẠI CUỐI NẾN (MARK-TO-MARKET)
+            # 4. CẬP NHẬT ALPHA V3.6: BREAKEVEN, PYRAMIDING & CHANDELIER STOP
+            if open_pos is not None:
+                open_pos["highest_price"] = max(open_pos.get("highest_price", open_pos["exec_entry_price"]), bar_high)
+                open_pos["lowest_price"] = min(open_pos.get("lowest_price", open_pos["exec_entry_price"]), bar_low)
+
+                r_dist = open_pos["initial_risk_dist"]
+
+                # Step A: Tự động dời SL về Breakeven (+ spread + slippage) khi >= +1.5R
+                if self.enable_pyramiding and not open_pos["is_breakeven_moved"] and r_dist > 0:
+                    r_gain = (
+                        (bar_close - open_pos["exec_entry_price"]) / r_dist
+                        if open_pos["side"] == "BUY"
+                        else (open_pos["exec_entry_price"] - bar_close) / r_dist
+                    )
+                    if r_gain >= self.pyramid_r_threshold:
+                        open_pos["is_breakeven_moved"] = True
+                        spread_usd = self.get_effective_spread(row, ts)
+                        slippage = self.slippage_usd
+                        if open_pos["side"] == "BUY":
+                            be_sl = open_pos["exec_entry_price"] + spread_usd + 2.0 * slippage
+                            open_pos["stop_loss"] = max(open_pos["stop_loss"], be_sl)
+                        else:
+                            be_sl = open_pos["exec_entry_price"] - (spread_usd + 2.0 * slippage)
+                            open_pos["stop_loss"] = min(open_pos["stop_loss"], be_sl)
+
+                # Step B: Trigger Pyramiding khi đóng nến vượt đỉnh/đáy mới
+                if (
+                    self.enable_pyramiding
+                    and open_pos["is_breakeven_moved"]
+                    and open_pos.get("pyramid_count", 0) == 0
+                    and open_pos.get("pyramid_leg") is None
+                    and not open_pos.get("pending_pyramid", False)
+                ):
+                    if open_pos["side"] == "BUY":
+                        if bar_close > open_pos.get("prev_highest_close", open_pos["exec_entry_price"]):
+                            open_pos["pending_pyramid"] = True
+                    else:
+                        if bar_close < open_pos.get("prev_lowest_close", open_pos["exec_entry_price"]):
+                            open_pos["pending_pyramid"] = True
+
+                open_pos["prev_highest_close"] = max(open_pos.get("prev_highest_close", open_pos["exec_entry_price"]), bar_close)
+                open_pos["prev_lowest_close"] = min(open_pos.get("prev_lowest_close", open_pos["exec_entry_price"]), bar_close)
+
+                # Chandelier Trailing Stop (2.0x ATR) khi đạt >= +3.0R
+                if self.enable_chandelier and r_dist > 0:
+                    r_gain = (
+                        (bar_close - open_pos["exec_entry_price"]) / r_dist
+                        if open_pos["side"] == "BUY"
+                        else (open_pos["exec_entry_price"] - bar_close) / r_dist
+                    )
+                    if r_gain >= self.chandelier_r_threshold or open_pos.get("is_chandelier_active", False):
+                        open_pos["is_chandelier_active"] = True
+                        atr_now = float(row.get("atr", 0.0))
+                        if atr_now > 0:
+                            if open_pos["side"] == "BUY":
+                                chan_sl = open_pos["highest_price"] - self.chandelier_atr_mult * atr_now
+                                open_pos["stop_loss"] = max(open_pos["stop_loss"], chan_sl)
+                                if open_pos.get("pyramid_leg"):
+                                    open_pos["pyramid_leg"]["stop_loss"] = max(open_pos["pyramid_leg"]["stop_loss"], chan_sl)
+                            else:
+                                chan_sl = open_pos["lowest_price"] + self.chandelier_atr_mult * atr_now
+                                open_pos["stop_loss"] = min(open_pos["stop_loss"], chan_sl)
+                                if open_pos.get("pyramid_leg"):
+                                    open_pos["pyramid_leg"]["stop_loss"] = min(open_pos["pyramid_leg"]["stop_loss"], chan_sl)
+
+            # 5. GHI NHẬN EQUITY TẠI CUỐI NẾN (MARK-TO-MARKET)
             unrealized_pnl = 0.0
             if open_pos is not None:
                 pos_side = open_pos["side"]
-                # Mark to market theo bar_close
                 if pos_side == "BUY":
                     unrealized_pnl = (bar_close - open_pos["exec_entry_price"]) * open_pos["units"]
                 else:
                     unrealized_pnl = (open_pos["exec_entry_price"] - bar_close) * open_pos["units"]
                 unrealized_pnl -= open_pos["accumulated_swap_cost"]
+
+                if open_pos.get("pyramid_leg") is not None:
+                    pyr = open_pos["pyramid_leg"]
+                    if pos_side == "BUY":
+                        unrealized_pnl += (bar_close - pyr["exec_entry_price"]) * pyr["units"]
+                    else:
+                        unrealized_pnl += (pyr["exec_entry_price"] - bar_close) * pyr["units"]
+                    unrealized_pnl -= pyr["accumulated_swap_cost"]
 
             bar_equity = current_equity + unrealized_pnl
             equity_records.append({
@@ -367,7 +597,7 @@ class GoldBacktestEngine:
                 "in_position": open_pos is not None,
             })
 
-        # 5. TẤT TOÁN VỊ THẾ CUỐI KỲ (END OF DATA)
+        # 6. TẤT TOÁN VỊ THẾ CUỐI KỲ (END OF DATA)
         if open_pos is not None:
             last_ts = timestamps[-1]
             last_row = data.iloc[-1]
@@ -404,16 +634,45 @@ class GoldBacktestEngine:
                 net_pnl=net_pnl,
                 net_pnl_pct=(net_pnl / current_equity) * 100.0,
                 exit_reason="END_OF_DATA",
+                is_pyramid=False
             ))
+
+            if open_pos.get("pyramid_leg") is not None:
+                pyr = open_pos["pyramid_leg"]
+                pyr_gross = (
+                    (exec_exit_price - pyr["exec_entry_price"]) * pyr["units"]
+                    if open_pos["side"] == "BUY"
+                    else (pyr["exec_entry_price"] - exec_exit_price) * pyr["units"]
+                )
+                pyr_net = pyr_gross - pyr["accumulated_swap_cost"]
+                current_equity += pyr_net
+                trades.append(GoldTradeRecord(
+                    entry_time=pyr["entry_time"],
+                    exit_time=last_ts,
+                    symbol="XAUUSD",
+                    side=open_pos["side"],
+                    entry_price=pyr["exec_entry_price"],
+                    exit_price=exec_exit_price,
+                    lots=pyr["lots"],
+                    units=pyr["units"],
+                    gross_pnl=pyr_gross + pyr["entry_spread_cost"] + pyr["entry_slippage_cost"],
+                    spread_cost=pyr["entry_spread_cost"] + (spread_usd * pyr["units"] if open_pos["side"] == "SELL" else 0.0),
+                    slippage_cost=pyr["entry_slippage_cost"] + (slippage * pyr["units"]),
+                    swap_cost=pyr["accumulated_swap_cost"],
+                    net_pnl=pyr_net,
+                    net_pnl_pct=(pyr_net / current_equity) * 100.0,
+                    exit_reason="END_OF_DATA",
+                    is_pyramid=True
+                ))
+
             open_pos = None
 
-            # Cập nhật điểm equity cuối cùng
             if equity_records:
                 equity_records[-1]["equity"] = current_equity
 
         equity_df = pd.DataFrame(equity_records).set_index("timestamp")
 
-        # 6. KIỂM CHỨNG BẢO TOÀN KẾ TOÁN (ZERO-LEAK ACCOUNTING RECONCILIATION)
+        # 7. KIỂM CHỨNG BẢO TOÀN KẾ TOÁN (ZERO-LEAK ACCOUNTING RECONCILIATION)
         total_trade_pnl = sum(t.net_pnl for t in trades)
         equity_diff = current_equity - self.initial_capital
         discrepancy = abs(equity_diff - total_trade_pnl)
@@ -428,105 +687,73 @@ class GoldBacktestEngine:
         return metrics, equity_df, trades
 
     def _calculate_metrics(self, equity_df: pd.DataFrame, trades: List[GoldTradeRecord]) -> GoldBacktestMetrics:
-        """Tính toán toàn bộ chỉ số hiệu suất định lượng chuẩn mực."""
-        if equity_df.empty or len(trades) == 0:
-            return GoldBacktestMetrics(
-                initial_capital=self.initial_capital,
-                final_equity=self.initial_capital,
-                net_profit=0.0,
-                total_return_pct=0.0,
-                cagr_pct=0.0,
-                sharpe_ratio=0.0,
-                sortino_ratio=0.0,
-                max_drawdown_pct=0.0,
-                calmar_ratio=0.0,
-                total_trades=0,
-                winning_trades=0,
-                losing_trades=0,
-                win_rate_pct=0.0,
-                profit_factor=0.0,
-                avg_trade_pnl=0.0,
-                payoff_ratio=0.0,
-                total_spread_cost=0.0,
-                total_slippage_cost=0.0,
-                total_swap_cost=0.0,
-            )
-
-        final_equity = float(equity_df["equity"].iloc[-1])
+        final_equity = equity_df["equity"].iloc[-1]
         net_profit = final_equity - self.initial_capital
         total_return_pct = (net_profit / self.initial_capital) * 100.0
 
-        # Số năm thực tế
         start_date = equity_df.index[0]
         end_date = equity_df.index[-1]
-        days = max((end_date - start_date).total_seconds() / 86400.0, 1.0)
-        years = days / 365.25
+        duration_days = (end_date - start_date).total_seconds() / 86400.0
+        duration_years = max(duration_days / 365.25, 0.01)
 
-        cagr_pct = (((final_equity / self.initial_capital) ** (1.0 / years)) - 1.0) * 100.0 if final_equity > 0 and years > 0 else 0.0
+        cagr_pct = (((final_equity / self.initial_capital) ** (1.0 / duration_years)) - 1.0) * 100.0
 
-        # Drawdown
-        equity_series = equity_df["equity"]
-        running_max = equity_series.cummax()
-        drawdowns = (equity_series - running_max) / running_max
-        max_drawdown_pct = abs(float(drawdowns.min())) * 100.0
+        daily_series = equity_df["equity"].resample("1D").last().dropna()
+        daily_returns = daily_series.pct_change().dropna()
 
-        # Returns & Sharpe
-        pct_changes = equity_series.pct_change().dropna()
-        # Xác định chu kỳ nến để scale Sharpe
-        step_seconds = float(pd.Series(equity_df.index).diff().dt.total_seconds().median())
-        bars_per_year = (365.25 * 86400.0) / max(step_seconds, 3600.0)
-        annual_factor = np.sqrt(bars_per_year)
+        mean_ret = daily_returns.mean()
+        std_ret = daily_returns.std()
+        annual_factor = np.sqrt(365.25)
+        sharpe_ratio = (mean_ret / (std_ret + 1e-9)) * annual_factor if std_ret > 0 else 0.0
 
-        mean_ret = pct_changes.mean()
-        std_ret = pct_changes.std()
-
-        sharpe_ratio = float(mean_ret / std_ret * annual_factor) if std_ret > 0 else 0.0
-
-        # Sortino
-        downside_ret = pct_changes[pct_changes < 0]
+        downside_ret = daily_returns[daily_returns < 0]
         downside_std = downside_ret.std()
-        sortino_ratio = float(mean_ret / downside_std * annual_factor) if downside_std > 0 else 0.0
+        sortino_ratio = (mean_ret / (downside_std + 1e-9)) * annual_factor if downside_std > 0 else 0.0
 
-        calmar_ratio = (cagr_pct / max_drawdown_pct) if max_drawdown_pct > 0 else 0.0
+        cummax = equity_df["equity"].cummax()
+        drawdown = (equity_df["equity"] - cummax) / cummax
+        max_drawdown_pct = abs(drawdown.min()) * 100.0
 
-        # Phân tích lệnh
-        winning = [t for t in trades if t.net_pnl > 0]
-        losing = [t for t in trades if t.net_pnl <= 0]
+        calmar_ratio = cagr_pct / max_drawdown_pct if max_drawdown_pct > 0 else 0.0
+
         total_trades = len(trades)
-        win_rate_pct = (len(winning) / total_trades * 100.0) if total_trades > 0 else 0.0
+        winning_trades = len([t for t in trades if t.net_pnl > 0])
+        losing_trades = len([t for t in trades if t.net_pnl < 0])
+        win_rate_pct = (winning_trades / total_trades * 100.0) if total_trades > 0 else 0.0
 
-        gross_profits = sum(t.net_pnl for t in winning)
-        gross_losses = abs(sum(t.net_pnl for t in losing))
-        profit_factor = (gross_profits / gross_losses) if gross_losses > 0 else (99.0 if gross_profits > 0 else 0.0)
+        gross_wins = sum(t.net_pnl for t in trades if t.net_pnl > 0)
+        gross_losses = abs(sum(t.net_pnl for t in trades if t.net_pnl < 0))
+        profit_factor = (gross_wins / gross_losses) if gross_losses > 0 else (99.0 if gross_wins > 0 else 0.0)
 
-        avg_trade_pnl = net_profit / total_trades if total_trades > 0 else 0.0
-
-        avg_win = gross_profits / len(winning) if winning else 0.0
-        avg_loss = gross_losses / len(losing) if losing else 0.0
+        avg_trade_pnl = (sum(t.net_pnl for t in trades) / total_trades) if total_trades > 0 else 0.0
+        avg_win = (gross_wins / winning_trades) if winning_trades > 0 else 0.0
+        avg_loss = (gross_losses / losing_trades) if losing_trades > 0 else 0.0
         payoff_ratio = (avg_win / avg_loss) if avg_loss > 0 else 0.0
 
         total_spread = sum(t.spread_cost for t in trades)
         total_slippage = sum(t.slippage_cost for t in trades)
         total_swap = sum(t.swap_cost for t in trades)
+        pyramid_trades_count = len([t for t in trades if t.is_pyramid])
 
         return GoldBacktestMetrics(
             initial_capital=self.initial_capital,
-            final_equity=round(final_equity, 2),
-            net_profit=round(net_profit, 2),
-            total_return_pct=round(total_return_pct, 2),
-            cagr_pct=round(cagr_pct, 2),
-            sharpe_ratio=round(sharpe_ratio, 2),
-            sortino_ratio=round(sortino_ratio, 2),
-            max_drawdown_pct=round(max_drawdown_pct, 2),
-            calmar_ratio=round(calmar_ratio, 2),
+            final_equity=final_equity,
+            net_profit=net_profit,
+            total_return_pct=total_return_pct,
+            cagr_pct=cagr_pct,
+            sharpe_ratio=sharpe_ratio,
+            sortino_ratio=sortino_ratio,
+            max_drawdown_pct=max_drawdown_pct,
+            calmar_ratio=calmar_ratio,
             total_trades=total_trades,
-            winning_trades=len(winning),
-            losing_trades=len(losing),
-            win_rate_pct=round(win_rate_pct, 2),
-            profit_factor=round(profit_factor, 2),
-            avg_trade_pnl=round(avg_trade_pnl, 2),
-            payoff_ratio=round(payoff_ratio, 2),
-            total_spread_cost=round(total_spread, 2),
-            total_slippage_cost=round(total_slippage, 2),
-            total_swap_cost=round(total_swap, 2),
+            winning_trades=winning_trades,
+            losing_trades=losing_trades,
+            win_rate_pct=win_rate_pct,
+            profit_factor=profit_factor,
+            avg_trade_pnl=avg_trade_pnl,
+            payoff_ratio=payoff_ratio,
+            total_spread_cost=total_spread,
+            total_slippage_cost=total_slippage,
+            total_swap_cost=total_swap,
+            pyramid_trades_count=pyramid_trades_count
         )

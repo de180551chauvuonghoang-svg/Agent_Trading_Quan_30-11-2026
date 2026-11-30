@@ -21,6 +21,7 @@ class PortfolioTradeRecord:
     net_pnl: float
     net_pnl_pct: float
     exit_reason: str
+    is_pyramid: bool = False
 
 @dataclass
 class AssetPerformance:
@@ -55,6 +56,7 @@ class PortfolioMetrics:
     total_fees_paid: float
     total_funding_paid: float
     asset_breakdown: Dict[str, AssetPerformance] = field(default_factory=dict)
+    pyramid_trades_count: int = 0
 
 class MultiAssetPortfolioBacktester:
     """
@@ -65,6 +67,7 @@ class MultiAssetPortfolioBacktester:
     - Khử hoàn toàn Look-Ahead Bias: Tín hiệu tại đóng nến t, khớp lệnh tại Open nến t+1.
     - Tất toán cưỡng bức nến cuối cùng (END_OF_DATA Mark-to-Market).
     - Đối soát kế toán 100%: Final Equity == Initial Capital + Sum(Net PnL).
+    - Hỗ trợ Alpha v3.6 Upgrades (Breakeven + Risk-Free Pyramiding + Chandelier Trailing Stop).
     """
     def __init__(
         self,
@@ -73,7 +76,14 @@ class MultiAssetPortfolioBacktester:
         initial_capital: float = 10000.0,
         fee_rate: float = 0.0005,         # 0.05% Taker fee
         slippage_rate: float = 0.0003,     # 0.03% Slippage
-        default_funding_rate_8h: float = 0.0001 # 0.01% mỗi 8h
+        default_funding_rate_8h: float = 0.0001, # 0.01% mỗi 8h
+        enable_pyramiding: bool = False,
+        enable_chandelier: bool = False,
+        pyramid_r_threshold: float = 1.5,
+        pyramid_size_mult: float = 0.5,
+        pyramid_atr_sl_mult: float = 2.5,
+        chandelier_r_threshold: float = 3.0,
+        chandelier_atr_mult: float = 2.0,
     ):
         self.strategy_factory = strategy_factory
         self.risk_manager = risk_manager
@@ -81,6 +91,13 @@ class MultiAssetPortfolioBacktester:
         self.fee_rate = fee_rate
         self.slippage_rate = slippage_rate
         self.default_funding_rate_8h = default_funding_rate_8h
+        self.enable_pyramiding = enable_pyramiding
+        self.enable_chandelier = enable_chandelier
+        self.pyramid_r_threshold = pyramid_r_threshold
+        self.pyramid_size_mult = pyramid_size_mult
+        self.pyramid_atr_sl_mult = pyramid_atr_sl_mult
+        self.chandelier_r_threshold = chandelier_r_threshold
+        self.chandelier_atr_mult = chandelier_atr_mult
 
     def run(
         self,
@@ -101,7 +118,7 @@ class MultiAssetPortfolioBacktester:
                 common_index = common_index.intersection(df.index)
 
         common_index = common_index.sort_values()
-        logger.info(f"Đã đồng bộ {len(prep_data)} tài sản trên {len(common_index)} mốc thời gian 1H chung.")
+        logger.info(f"Đã đồng bộ {len(prep_data)} tài sản trên {len(common_index)} mốc thời gian chung.")
 
         # Reindex toàn bộ dữ liệu theo common_index
         aligned_data: Dict[str, pd.DataFrame] = {}
@@ -131,6 +148,7 @@ class MultiAssetPortfolioBacktester:
             if ts.hour in (0, 8, 16) and len(open_positions) > 0:
                 for symbol, pos in list(open_positions.items()):
                     curr_close = aligned_data[symbol]["close"].iloc[i]
+                    # Funding cho vị thế gốc
                     pos_val = pos["units"] * curr_close
                     if pos["side"] == "BUY":
                         funding_cost = pos_val * self.default_funding_rate_8h
@@ -140,6 +158,19 @@ class MultiAssetPortfolioBacktester:
                     equity -= funding_cost
                     total_funding_paid += funding_cost
                     pos["accumulated_funding"] += funding_cost
+
+                    # Funding cho pyramid leg nếu có
+                    if pos.get("pyramid_leg") is not None:
+                        pyr = pos["pyramid_leg"]
+                        pyr_val = pyr["units"] * curr_close
+                        if pos["side"] == "BUY":
+                            pyr_funding = pyr_val * self.default_funding_rate_8h
+                        else:
+                            pyr_funding = -pyr_val * self.default_funding_rate_8h
+
+                        equity -= pyr_funding
+                        total_funding_paid += pyr_funding
+                        pyr["accumulated_funding"] += pyr_funding
 
             # -------------------------------------------------------------
             # B. KIỂM TRA ĐÓNG / DỪNG LỖ VỊ THẾ HIỆN TẠI (Exit Check trên nến t+1)
@@ -167,6 +198,7 @@ class MultiAssetPortfolioBacktester:
                 exit_price = 0.0
                 exit_reason = ""
 
+                # Kiểm tra thoát lệnh vị thế gốc
                 if side == "BUY":
                     if sl_price is not None and next_low <= sl_price:
                         exit_price = min(next_open, sl_price) * (1 - self.slippage_rate)
@@ -203,6 +235,49 @@ class MultiAssetPortfolioBacktester:
                         exit_triggered = True
                         exit_reason = "REVERSAL"
 
+                # Thoát Pyramid leg riêng lẻ nếu chỉ chạm SL của pyramid mà không chạm SL gốc
+                pyr = pos.get("pyramid_leg")
+                if pyr is not None and not exit_triggered:
+                    pyr_sl = pyr.get("stop_loss_price")
+                    pyr_exit = False
+                    pyr_exit_price = 0.0
+                    if side == "BUY" and pyr_sl is not None and next_low <= pyr_sl:
+                        pyr_exit = True
+                        pyr_exit_price = min(next_open, pyr_sl) * (1 - self.slippage_rate)
+                    elif side == "SELL" and pyr_sl is not None and next_high >= pyr_sl:
+                        pyr_exit = True
+                        pyr_exit_price = max(next_open, pyr_sl) * (1 + self.slippage_rate)
+
+                    if pyr_exit:
+                        p_units = pyr["units"]
+                        p_fee = pyr_exit_price * p_units * self.fee_rate
+                        total_fees_paid += (pyr["entry_fee"] + p_fee)
+                        if side == "BUY":
+                            p_gross = (pyr_exit_price - pyr["entry_price"]) * p_units
+                        else:
+                            p_gross = (pyr["entry_price"] - pyr_exit_price) * p_units
+                        p_net = p_gross - (pyr["entry_fee"] + p_fee) - pyr["accumulated_funding"]
+                        equity += p_gross - p_fee
+                        self.risk_manager.record_closed_trade_pnl(p_net, equity)
+                        trades.append(PortfolioTradeRecord(
+                            entry_time=pyr["entry_time"],
+                            exit_time=next_ts,
+                            symbol=symbol,
+                            side=side,
+                            entry_price=pyr["entry_price"],
+                            exit_price=pyr_exit_price,
+                            units=p_units,
+                            gross_pnl=p_gross,
+                            fee_paid=pyr["entry_fee"] + p_fee,
+                            funding_paid=pyr["accumulated_funding"],
+                            net_pnl=p_net,
+                            net_pnl_pct=(p_net / (pyr["entry_price"] * p_units)) * 100.0,
+                            exit_reason="PYRAMID_STOP_LOSS",
+                            is_pyramid=True
+                        ))
+                        pos["pyramid_leg"] = None
+
+                # Nếu vị thế gốc thoát -> Tất toán cả vị thế gốc và pyramid leg (nếu còn)
                 if exit_triggered:
                     exit_fee = exit_price * units * self.fee_rate
                     total_fees_paid += (entry_fee + exit_fee)
@@ -217,7 +292,7 @@ class MultiAssetPortfolioBacktester:
 
                     self.risk_manager.record_closed_trade_pnl(net_pnl, equity)
 
-                    trade = PortfolioTradeRecord(
+                    trades.append(PortfolioTradeRecord(
                         entry_time=pos["entry_time"],
                         exit_time=next_ts,
                         symbol=symbol,
@@ -229,14 +304,88 @@ class MultiAssetPortfolioBacktester:
                         fee_paid=entry_fee + exit_fee,
                         funding_paid=accumulated_funding,
                         net_pnl=net_pnl,
-                        net_pnl_pct=(net_pnl / (entry_price * units)) * 100,
-                        exit_reason=exit_reason
-                    )
-                    trades.append(trade)
+                        net_pnl_pct=(net_pnl / (entry_price * units)) * 100.0,
+                        exit_reason=exit_reason,
+                        is_pyramid=False
+                    ))
+
+                    # Đóng nốt pyramid leg nếu còn tồn tại
+                    if pos.get("pyramid_leg") is not None:
+                        pyr = pos["pyramid_leg"]
+                        p_units = pyr["units"]
+                        p_exit_fee = exit_price * p_units * self.fee_rate
+                        total_fees_paid += (pyr["entry_fee"] + p_exit_fee)
+                        if side == "BUY":
+                            p_gross = (exit_price - pyr["entry_price"]) * p_units
+                        else:
+                            p_gross = (pyr["entry_price"] - exit_price) * p_units
+                        p_net = p_gross - (pyr["entry_fee"] + p_exit_fee) - pyr["accumulated_funding"]
+                        equity += p_gross - p_exit_fee
+                        self.risk_manager.record_closed_trade_pnl(p_net, equity)
+                        trades.append(PortfolioTradeRecord(
+                            entry_time=pyr["entry_time"],
+                            exit_time=next_ts,
+                            symbol=symbol,
+                            side=side,
+                            entry_price=pyr["entry_price"],
+                            exit_price=exit_price,
+                            units=p_units,
+                            gross_pnl=p_gross,
+                            fee_paid=pyr["entry_fee"] + p_exit_fee,
+                            funding_paid=pyr["accumulated_funding"],
+                            net_pnl=p_net,
+                            net_pnl_pct=(p_net / (pyr["entry_price"] * p_units)) * 100.0,
+                            exit_reason=exit_reason,
+                            is_pyramid=True
+                        ))
+
                     del open_positions[symbol]
 
             # -------------------------------------------------------------
-            # C. KIỂM TRA MỞ VỊ THẾ MỚI (Entry Check ở nến t, khớp ở t+1)
+            # C. KHỚP LỆNH PYRAMIDING PENDING (Thực thi tại Open nến t+1)
+            # -------------------------------------------------------------
+            for symbol, pos in list(open_positions.items()):
+                if pos.get("pending_pyramid") and pos.get("pyramid_leg") is None:
+                    df_sym = aligned_data[symbol]
+                    next_open = df_sym["open"].iloc[i + 1]
+                    pyr_units = pos["units"] * self.pyramid_size_mult
+                    pyr_notional = pyr_units * next_open
+
+                    current_notional = sum(
+                        (p["units"] + (p["pyramid_leg"]["units"] if p.get("pyramid_leg") else 0.0))
+                        * p.get("current_price", p["entry_price"])
+                        for p in open_positions.values()
+                    )
+
+                    # Kiểm tra trần Max Portfolio Leverage (3.5x)
+                    if (current_notional + pyr_notional) / max(equity, 1.0) <= self.risk_manager.max_portfolio_leverage:
+                        side = pos["side"]
+                        if side == "BUY":
+                            pyr_exec_price = next_open * (1 + self.slippage_rate)
+                            atr_i = df_sym["atr"].iloc[i]
+                            pyr_sl = pyr_exec_price - self.pyramid_atr_sl_mult * atr_i
+                        else:
+                            pyr_exec_price = next_open * (1 - self.slippage_rate)
+                            atr_i = df_sym["atr"].iloc[i]
+                            pyr_sl = pyr_exec_price + self.pyramid_atr_sl_mult * atr_i
+
+                        pyr_entry_fee = pyr_exec_price * pyr_units * self.fee_rate
+                        equity -= pyr_entry_fee
+
+                        pos["pyramid_leg"] = {
+                            "entry_time": next_ts,
+                            "entry_price": pyr_exec_price,
+                            "units": pyr_units,
+                            "entry_fee": pyr_entry_fee,
+                            "accumulated_funding": 0.0,
+                            "stop_loss_price": pyr_sl,
+                            "initial_risk_dist": abs(pyr_exec_price - pyr_sl)
+                        }
+                        pos["pyramid_count"] = 1
+                    pos["pending_pyramid"] = False
+
+            # -------------------------------------------------------------
+            # D. KIỂM TRA MỞ VỊ THẾ MỚI (Entry Check ở nến t, khớp ở t+1)
             # -------------------------------------------------------------
             if i > 50:
                 for symbol in aligned_data:
@@ -277,12 +426,87 @@ class MultiAssetPortfolioBacktester:
                                 "units": units,
                                 "entry_fee": entry_fee,
                                 "accumulated_funding": 0.0,
+                                "initial_stop_loss": assessment.stop_loss_price,
                                 "stop_loss_price": assessment.stop_loss_price,
                                 "take_profit_price": assessment.take_profit_price,
-                                "current_price": exec_price
+                                "current_price": exec_price,
+                                "initial_risk_dist": abs(exec_price - assessment.stop_loss_price),
+                                "highest_price": exec_price,
+                                "lowest_price": exec_price,
+                                "prev_highest_close": exec_price,
+                                "prev_lowest_close": exec_price,
+                                "is_breakeven_moved": False,
+                                "is_chandelier_active": False,
+                                "pyramid_leg": None,
+                                "pyramid_count": 0,
+                                "pending_pyramid": False,
                             }
 
-            # Lưu Equity Curve
+            # -------------------------------------------------------------
+            # E. CẬP NHẬT ALPHA V3.6: BREAKEVEN, PYRAMIDING & CHANDELIER STOP
+            # -------------------------------------------------------------
+            for symbol, pos in open_positions.items():
+                df_sym = aligned_data[symbol]
+                bar_h = df_sym["high"].iloc[i]
+                bar_l = df_sym["low"].iloc[i]
+                bar_c = df_sym["close"].iloc[i]
+                atr_i = df_sym["atr"].iloc[i]
+
+                pos["highest_price"] = max(pos.get("highest_price", pos["entry_price"]), bar_h)
+                pos["lowest_price"] = min(pos.get("lowest_price", pos["entry_price"]), bar_l)
+
+                r_dist = pos["initial_risk_dist"]
+
+                # 1. Step A: Tự động dời Stop Loss về Breakeven (+ phí) khi đạt >= +1.5R
+                if self.enable_pyramiding and not pos["is_breakeven_moved"] and r_dist > 0:
+                    r_gain = (bar_c - pos["entry_price"]) / r_dist if pos["side"] == "BUY" else (pos["entry_price"] - bar_c) / r_dist
+                    if r_gain >= self.pyramid_r_threshold:
+                        pos["is_breakeven_moved"] = True
+                        if pos["side"] == "BUY":
+                            be_sl = pos["entry_price"] * (1.0 + 2.0 * (self.fee_rate + self.slippage_rate))
+                            pos["stop_loss_price"] = max(pos["stop_loss_price"], be_sl)
+                        else:
+                            be_sl = pos["entry_price"] * (1.0 - 2.0 * (self.fee_rate + self.slippage_rate))
+                            pos["stop_loss_price"] = min(pos["stop_loss_price"], be_sl)
+
+                # 2. Step B: Trigger nhồi lệnh Pyramiding khi đóng nến vượt đỉnh/đáy mới
+                if (
+                    self.enable_pyramiding
+                    and pos["is_breakeven_moved"]
+                    and pos.get("pyramid_count", 0) == 0
+                    and pos.get("pyramid_leg") is None
+                    and not pos.get("pending_pyramid", False)
+                ):
+                    if pos["side"] == "BUY":
+                        if bar_c > pos.get("prev_highest_close", pos["entry_price"]):
+                            pos["pending_pyramid"] = True
+                    else:
+                        if bar_c < pos.get("prev_lowest_close", pos["entry_price"]):
+                            pos["pending_pyramid"] = True
+
+                pos["prev_highest_close"] = max(pos.get("prev_highest_close", pos["entry_price"]), bar_c)
+                pos["prev_lowest_close"] = min(pos.get("prev_lowest_close", pos["entry_price"]), bar_c)
+
+                # 3. Chandelier Trailing Stop (2.0x ATR) khi đạt >= +3.0R
+                if self.enable_chandelier and r_dist > 0:
+                    r_gain = (bar_c - pos["entry_price"]) / r_dist if pos["side"] == "BUY" else (pos["entry_price"] - bar_c) / r_dist
+                    if r_gain >= self.chandelier_r_threshold or pos.get("is_chandelier_active", False):
+                        pos["is_chandelier_active"] = True
+                        if atr_i > 0:
+                            if pos["side"] == "BUY":
+                                chan_sl = pos["highest_price"] - self.chandelier_atr_mult * atr_i
+                                pos["stop_loss_price"] = max(pos["stop_loss_price"], chan_sl)
+                                if pos.get("pyramid_leg"):
+                                    pos["pyramid_leg"]["stop_loss_price"] = max(pos["pyramid_leg"]["stop_loss_price"], chan_sl)
+                            else:
+                                chan_sl = pos["lowest_price"] + self.chandelier_atr_mult * atr_i
+                                pos["stop_loss_price"] = min(pos["stop_loss_price"], chan_sl)
+                                if pos.get("pyramid_leg"):
+                                    pos["pyramid_leg"]["stop_loss_price"] = min(pos["pyramid_leg"]["stop_loss_price"], chan_sl)
+
+            # -------------------------------------------------------------
+            # F. LƯU EQUITY CURVE (Mark-to-Market)
+            # -------------------------------------------------------------
             unrealized_pnl = 0.0
             for symbol, pos in open_positions.items():
                 curr_c = aligned_data[symbol]["close"].iloc[i]
@@ -292,6 +516,13 @@ class MultiAssetPortfolioBacktester:
                 else:
                     unrealized_pnl += (pos["entry_price"] - curr_c) * pos["units"]
 
+                if pos.get("pyramid_leg") is not None:
+                    pyr = pos["pyramid_leg"]
+                    if pos["side"] == "BUY":
+                        unrealized_pnl += (curr_c - pyr["entry_price"]) * pyr["units"]
+                    else:
+                        unrealized_pnl += (pyr["entry_price"] - curr_c) * pyr["units"]
+
             equity_curve.append({
                 "timestamp": ts,
                 "equity": equity + unrealized_pnl,
@@ -300,7 +531,7 @@ class MultiAssetPortfolioBacktester:
             })
 
         # -----------------------------------------------------------------
-        # D. TẤT TOÁN VỊ THẾ CÒN MỞ Ở NẾN CUỐI CÙNG (END_OF_DATA Mark-to-Market)
+        # G. TẤT TOÁN VỊ THẾ CÒN MỞ Ở NẾN CUỐI CÙNG (END_OF_DATA Mark-to-Market)
         # -----------------------------------------------------------------
         last_ts = timestamps[-1]
         for symbol, pos in list(open_positions.items()):
@@ -323,7 +554,7 @@ class MultiAssetPortfolioBacktester:
             total_fees_paid += (entry_fee + exit_fee)
             equity += gross_pnl - exit_fee
 
-            trade = PortfolioTradeRecord(
+            trades.append(PortfolioTradeRecord(
                 entry_time=pos["entry_time"],
                 exit_time=last_ts,
                 symbol=symbol,
@@ -335,10 +566,40 @@ class MultiAssetPortfolioBacktester:
                 fee_paid=entry_fee + exit_fee,
                 funding_paid=accumulated_funding,
                 net_pnl=net_pnl,
-                net_pnl_pct=(net_pnl / (entry_price * units)) * 100,
-                exit_reason="END_OF_DATA"
-            )
-            trades.append(trade)
+                net_pnl_pct=(net_pnl / (entry_price * units)) * 100.0,
+                exit_reason="END_OF_DATA",
+                is_pyramid=False
+            ))
+
+            # Tất toán pyramid leg nếu có
+            if pos.get("pyramid_leg") is not None:
+                pyr = pos["pyramid_leg"]
+                p_units = pyr["units"]
+                p_exit_fee = exit_price * p_units * self.fee_rate
+                total_fees_paid += (pyr["entry_fee"] + p_exit_fee)
+                if side == "BUY":
+                    p_gross = (exit_price - pyr["entry_price"]) * p_units
+                else:
+                    p_gross = (pyr["entry_price"] - exit_price) * p_units
+                p_net = p_gross - (pyr["entry_fee"] + p_exit_fee) - pyr["accumulated_funding"]
+                equity += p_gross - p_exit_fee
+                trades.append(PortfolioTradeRecord(
+                    entry_time=pyr["entry_time"],
+                    exit_time=last_ts,
+                    symbol=symbol,
+                    side=side,
+                    entry_price=pyr["entry_price"],
+                    exit_price=exit_price,
+                    units=p_units,
+                    gross_pnl=p_gross,
+                    fee_paid=pyr["entry_fee"] + p_exit_fee,
+                    funding_paid=pyr["accumulated_funding"],
+                    net_pnl=p_net,
+                    net_pnl_pct=(p_net / (pyr["entry_price"] * p_units)) * 100.0,
+                    exit_reason="END_OF_DATA",
+                    is_pyramid=True
+                ))
+
             del open_positions[symbol]
 
         equity_curve.append({
@@ -349,6 +610,16 @@ class MultiAssetPortfolioBacktester:
         })
 
         equity_df = pd.DataFrame(equity_curve).set_index("timestamp")
+
+        # Đối soát bảo toàn kế toán tuyệt đối (Zero-Leak Reconciliation)
+        total_trade_pnl = sum(t.net_pnl for t in trades)
+        equity_diff = equity - self.initial_capital
+        discrepancy = abs(equity_diff - total_trade_pnl)
+        if discrepancy > 1e-4:
+            raise AssertionError(
+                f"LỖI KẾ TOÁN ENGINE CRYPTO: Equity Diff (${equity_diff:.6f}) != Sum(Trade PnL) (${total_trade_pnl:.6f}). "
+                f"Lệch: ${discrepancy:.6f}"
+            )
 
         # 3. Tính toán các chỉ số định lượng toàn danh mục và từng tài sản
         metrics = self._calculate_metrics(equity_df, trades, total_fees_paid, total_funding_paid)
@@ -412,6 +683,8 @@ class MultiAssetPortfolioBacktester:
         avg_loss = (gross_losses / losing_trades) if losing_trades > 0 else 0.0
         payoff_ratio = (avg_win / avg_loss) if avg_loss > 0 else 0.0
 
+        pyramid_trades_count = len([t for t in trades if t.is_pyramid])
+
         # Per-Asset Breakdown
         asset_breakdown: Dict[str, AssetPerformance] = {}
         symbols = set(t.symbol for t in trades)
@@ -459,5 +732,6 @@ class MultiAssetPortfolioBacktester:
             payoff_ratio=payoff_ratio,
             total_fees_paid=total_fees_paid,
             total_funding_paid=total_funding_paid,
-            asset_breakdown=asset_breakdown
+            asset_breakdown=asset_breakdown,
+            pyramid_trades_count=pyramid_trades_count
         )
