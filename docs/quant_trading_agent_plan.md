@@ -33,21 +33,21 @@ Xung đột cốt lõi: Thư viện `MetaTrader5` chính thức của MetaQuotes
 flowchart TD
     subgraph Windows_Node ["Windows Server VPS: MT5 Execution Bridge"]
         MT5_Term["MetaTrader 5 Terminal\n(Broker ECN/STP Account)"]
-        Bridge_Svc["MT5 Bridge Microservice\n(FastAPI + ZeroMQ / gRPC)"]
+        Bridge_Svc["MT5 Bridge Microservice\n(ZeroMQ PUB Tick Stream + FastAPI / gRPC Order API)"]
         MT5_Term <-->|IPC Shared Memory| Bridge_Svc
     end
 
     subgraph Linux_Node ["Linux VPS (Ubuntu 22.04 LTS): Quant Core Engine"]
         subgraph Data_Layer ["Data Ingestion & Event Stream"]
-            C_WS["Crypto WebSocket Engine\n(Binance/Bybit L2 Book & Trades)"]
-            News_Engine["Hard News Filter\n(ForexFactory / FXStreet Scraper)"]
+            C_WS["Nautilus Live / CCXT WS Engine\n(Binance/Bybit L2 Book & Trades)"]
+            News_Engine["Hard News Filter\n(ForexFactory Public JSON Endpoint)"]
             Timescale["TimescaleDB\n(Historical Ticks & OHLCV)"]
             Redis_Bus["Redis In-Memory\n(L1 Cache & Pub/Sub Bus)"]
         end
 
         subgraph Strategy_Layer ["Intelligence & Strategy Subsystem"]
             Macro_LLM["Macro Sentiment Agent\n(Background Cron - Pydantic Schema)"]
-            Alpha_Crypto["Crypto Quant Engine\n(Trend / Funding Arb / Breakout)"]
+            Alpha_Crypto["Nautilus Crypto Strategy Engine\n(Same Strategy for Backtest & Live)"]
             Alpha_Gold["Gold Quant Engine\n(Session Liquidity / SMC / Mean-Rev)"]
             Strat_Router["Strategy Orchestrator"]
         end
@@ -60,8 +60,8 @@ flowchart TD
         subgraph Execution_Layer ["Order Execution & State Manager"]
             Recon_Loop["State Reconciliation Loop\n(Runs every 30s + Cold Start)"]
             Idempotency["Idempotency Engine\n(Deterministic ClOrdId)"]
-            Crypto_Exec["Crypto Execution Router\n(CCXT Pro Direct)"]
-            Gold_Exec["Gold Bridge Client\n(ZeroMQ REP/REQ Client)"]
+            Crypto_Exec["Nautilus Crypto Live Adapter\n(Direct Binance/Bybit Execution)"]
+            Gold_Exec["Gold Bridge Client\n(FastAPI / gRPC Client with Timeout)"]
         end
 
         subgraph Ops_Layer ["Monitoring & Operations"]
@@ -71,10 +71,10 @@ flowchart TD
     end
 
     %% Network Connections
-    Bridge_Svc -->|ZeroMQ PUB: Tick Stream| Redis_Bus
-    Gold_Exec <-->|ZeroMQ REQ/REP over Tailscale/mTLS| Bridge_Svc
+    Bridge_Svc -->|ZeroMQ PUB/SUB: Tick Stream| Redis_Bus
+    Gold_Exec <-->|FastAPI REST / gRPC with Timeout & ClOrdId| Bridge_Svc
     C_WS --> Redis_Bus
-    News_Engine --> Strat_Router
+    News_Engine -->|Cache Events with TTL| Redis_Bus
     Redis_Bus --> Timescale
     Redis_Bus --> Strat_Router
     Macro_LLM -.->|Periodic Soft Bias| Strat_Router
@@ -183,8 +183,9 @@ class MacroRegimeOutput(BaseModel):
 | Thành phần | Công nghệ tiêu chuẩn | Vai trò kỹ thuật & Khắc phục rủi ro |
 | :--- | :--- | :--- |
 | **Hạ tầng Server** | **Linux VPS** (Core) + **Windows VPS** (MT5) | Tách biệt hoàn toàn môi trường, kết nối bảo mật qua Tailscale/WireGuard VPN |
-| **Giao tiếp IPC Đa Nền tảng** | **ZeroMQ (pyzmq)** hoặc **gRPC** | Truyền dữ liệu Tick từ Windows sang Linux với độ trễ dưới 2ms, không rò rỉ bộ nhớ |
-| **Crypto Connector** | `CCXT Pro` (WebSocket async) | Chuẩn hóa kết nối sàn, hỗ trợ Post-Only orders và quản lý WebSocket heartbeat |
+| **Giao tiếp IPC Đa Nền tảng** | **ZeroMQ PUB/SUB** (Stream tick) + **FastAPI (REST) / gRPC** (Gửi lệnh) | ZeroMQ PUB/SUB stream tick XAU/USD độ trễ micro-giây; luồng lệnh dùng REST/gRPC kèm Timeout 3-5s & `client_order_id` chống deadlock REQ/REP |
+| **Crypto Engine & Execution** | `NautilusTrader` Live Adapter (Binance/Bybit) | Dùng chung 1 codebase chiến lược cho cả Backtest và Live Trading, loại bỏ rủi ro lệch hành vi (behavioral mismatch) |
+| **Hard News Ingestion** | ForexFactory Public JSON Endpoint (`ff_calendar_thisweek.json`) | Lấy dữ liệu cấu trúc trực tiếp không scrape HTML, tự động parse qua Pydantic và cache vào Redis với TTL |
 | **Gold Connector** | `MetaTrader5` SDK (Python 3.11 trên Windows) | Giao tiếp trực tiếp với Core MT5 Terminal qua IPC nội bộ |
 | **CSDL Chuỗi Thời Gian** | `TimescaleDB` (PostgreSQL Engine) | Lưu trữ tick-level data, chunk time partitioning tối ưu tốc độ truy vấn lịch sử |
 | **Trạng Thái & Message Bus** | `Redis` (Cluster/Sentinel Ready) | Lưu trữ Order Cache, Pub/Sub tín hiệu giữa các Agent với độ trễ micro-giây |
@@ -232,8 +233,8 @@ flowchart TD
 ### Phase 4: Thiết Lập Windows MT5 Execution Bridge & Pipeline Dữ Liệu Vàng (Tuần 8 – 10)
 - [ ] Cài đặt Windows Server VPS, thiết lập MetaTrader 5 Terminal và kết nối tài khoản ECN/STP.
 - [ ] Phát triển microservice `MT5 Bridge` (Python FastAPI + ZeroMQ Socket Server) trên Windows:
-  - Stream tick Bid/Ask của XAU/USD qua ZeroMQ PUB sang Linux Core.
-  - Tiếp nhận lệnh giao dịch (`OrderSend`, `OrderModify`, `OrderClose`) qua ZeroMQ REP từ Linux Core.
+  - Stream tick Bid/Ask của XAU/USD qua ZeroMQ PUB sang Linux Core (ZeroMQ SUB).
+  - Tiếp nhận và xử lý lệnh giao dịch (`OrderSend`, `OrderModify`, `OrderClose`) qua endpoint **FastAPI (REST) hoặc gRPC** có kèm timeout 3-5s & `client_order_id` (chống deadlock của ZeroMQ REQ/REP).
 - [ ] Thiết lập mạng VPN nội bộ (Tailscale/WireGuard) kết nối giữa Linux VPS và Windows VPS.
 - [ ] Thu thập dữ liệu Tick Bid/Ask lịch sử của XAU/USD từ Dukascopy đưa vào TimescaleDB.
 

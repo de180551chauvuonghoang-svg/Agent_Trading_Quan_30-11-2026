@@ -1,0 +1,62 @@
+version: '3.8'
+
+services:
+  # ====================================================================
+  # 1. TIMESCALEDB (PostgreSQL 16 + TimescaleDB Extension)
+  # ====================================================================
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    container_name: quant_timescaledb
+    restart: unless-stopped
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-quant}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-quant_secure_pwd}
+      POSTGRES_DB: ${POSTGRES_DB:-quant_db}
+    volumes:
+      - timescale_data:/var/lib/postgresql/data
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/init_db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-quant} -d ${POSTGRES_DB:-quant_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - quant_network
+
+  # ====================================================================
+  # 2. REDIS 7 (In-Memory Pub/Sub Bus & L1 Cache with AOF Persistence)
+  # ====================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: quant_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command: >
+      redis-server 
+      --appendonly yes 
+      --appendfsync everysec 
+      --maxmemory 512mb 
+      --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - quant_network
+
+volumes:
+  timescale_data:
+    name: quant_timescale_data
+  redis_data:
+    name: quant_redis_data
+
+networks:
+  quant_network:
+    name: quant_network
+    driver: bridge

@@ -1,17 +1,23 @@
 """
 Điểm khởi chạy chính của hệ thống Multi-Agent Quant Trading.
 """
-from src.utils.logger import logger
-from config.settings import settings
+from src.core.logging import logger
+from src.config.settings import settings
 from src.connectors.crypto_connector import CryptoConnector
 from src.connectors.gold_connector import MT5GoldConnector
+from src.data_ingestion.news_filter import HardNewsFilter
 
 def main():
-    logger.info("=== KHỞI ĐỘNG HỆ THỐNG QUANT TRADING AGENT (CRYPTO & XAU/USD) ===")
+    logger.info("=== KHỞI ĐỘNG HỆ THỐNG QUANT TRADING AGENT (CRYPTO & XAU/USD) v2.0 ===")
+    logger.info(f"Môi trường: {settings.environment} | Log Level: {settings.log_level}")
     logger.info(f"Cấu hình: Sàn Crypto={settings.crypto_exchange}, Testnet={settings.crypto_testnet}")
-    logger.info(f"Cấu hình Rủi ro: Tối đa/lệnh={settings.max_risk_per_trade * 100}%, Tối đa DD/ngày={settings.daily_max_drawdown * 100}%")
+    logger.info(f"Cấu hình Rủi ro: Tối đa/lệnh={settings.max_account_risk_per_trade * 100}%, Tối đa DD/ngày={settings.daily_max_drawdown * 100}%")
 
-    # 1. Khởi tạo kết nối Crypto
+    # 1. Khởi tạo Hard News Filter
+    news_filter = HardNewsFilter()
+    logger.info(f"Hard News Filter đã nạp endpoint: {news_filter.calendar_url}")
+
+    # 2. Khởi tạo kết nối Crypto
     crypto = CryptoConnector(
         exchange_id=settings.crypto_exchange,
         api_key=settings.crypto_api_key,
@@ -20,16 +26,16 @@ def main():
     )
     crypto.initialize()
 
-    # 2. Khởi tạo kết nối MT5 (Vàng)
+    # 3. Khởi tạo kết nối MT5 (Vàng)
     gold = MT5GoldConnector(
-        account=settings.mt5_account,
-        password=settings.mt5_password,
-        server=settings.mt5_server,
-        terminal_path=settings.mt5_path
+        account=0,
+        password="",
+        server="",
+        terminal_path=""
     )
     gold.initialize()
 
-    logger.info("Hệ thống đã sẵn sàng cho giai đoạn phát triển chiến lược và backtest.")
+    logger.info("Hạ tầng Sprint 1 sẵn sàng cho Phase 1: Ingestion & Chiến lược Crypto.")
 
 if __name__ == "__main__":
     main()
