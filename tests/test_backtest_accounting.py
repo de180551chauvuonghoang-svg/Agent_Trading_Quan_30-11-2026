@@ -36,7 +36,7 @@ def test_accounting_reconciliation():
     """
     df = generate_mock_price_series(300)
     strategy = TrendAtrStrategy(StrategyParameters(resample_timeframe="4h", ema_fast=10, ema_slow=25))
-    risk_manager = RiskManager(capital_allocation_pct=0.95, daily_max_drawdown=0.20)
+    risk_manager = RiskManager(max_risk_per_trade=0.01, daily_max_drawdown=0.20, max_leverage=1.5)
     
     initial_cap = 10000.0
     backtester = EventDrivenBacktester(
@@ -74,3 +74,23 @@ def test_accounting_reconciliation():
     for t in trades:
         expected_net = t.gross_pnl - t.fee_paid - t.funding_paid
         assert abs(t.net_pnl - expected_net) < 1e-4
+
+def test_regime_strategy_accounting():
+    from src.strategies.regime_trend_strategy import RegimeTrendStrategy, RegimeStrategyParameters
+    df = generate_mock_price_series(300)
+    strategy = RegimeTrendStrategy(RegimeStrategyParameters(
+        model_type="OPTION_B",
+        resample_timeframe="4h",
+        donchian_entry_period=10,
+        donchian_exit_period=5,
+        use_macro_filter=False
+    ))
+    risk_manager = RiskManager(max_risk_per_trade=0.01, daily_max_drawdown=0.20, max_leverage=1.5)
+    backtester = EventDrivenBacktester(
+        strategy=strategy,
+        risk_manager=risk_manager,
+        initial_capital=10000.0
+    )
+    metrics, equity_df, trades = backtester.run(df, symbol="BTCUSDT")
+    sum_trade_pnl = sum(t.net_pnl for t in trades)
+    assert abs(metrics.final_equity - (10000.0 + sum_trade_pnl)) < 1e-4

@@ -4,7 +4,6 @@ from typing import List, Optional, Dict, Any, Tuple
 import pandas as pd
 import numpy as np
 from src.core.logging import logger
-from src.strategies.trend_atr_strategy import TrendAtrStrategy, SignalType
 from src.risk.risk_manager import RiskManager
 
 @dataclass
@@ -50,13 +49,14 @@ class EventDrivenBacktester:
     Event-Driven Backtest Engine chuẩn mực quỹ định lượng:
     - Khử hoàn toàn Look-Ahead Bias: Tín hiệu sinh ở nến t (closed), khớp lệnh ở Open nến t+1.
     - Đối soát kế toán 100%: Final Equity == Initial Capital + Sum(Trade Net PnL).
-    - Tự động đóng vị thế còn mở ở nến cuối cùng (Mark-to-Market tại nến kết thúc).
+    - Tự động tất toán vị thế còn mở ở nến cuối cùng (Mark-to-Market tại nến kết thúc).
     - Mô phỏng chính xác Funding Rate chu kỳ 8H (00:00, 08:00, 16:00 UTC) cho Futures.
     - Khấu trừ đầy đủ phí Maker/Taker và Slippage trên từng chiều giao dịch.
+    - Hỗ trợ Dynamic ATR Stop Loss, Take Profit và Exit Channels (Donchian / Regime).
     """
     def __init__(
         self,
-        strategy: TrendAtrStrategy,
+        strategy: Any,
         risk_manager: RiskManager,
         initial_capital: float = 10000.0,
         fee_rate: float = 0.0005,       # 0.05% Taker fee
@@ -86,6 +86,8 @@ class EventDrivenBacktester:
         lows = data["low"].values
         atrs = data["atr"].values
         signals = data["signal"].values
+        exit_longs = data["exit_long"].values if "exit_long" in data.columns else np.zeros(len(data), dtype=bool)
+        exit_shorts = data["exit_short"].values if "exit_short" in data.columns else np.zeros(len(data), dtype=bool)
 
         total_funding_paid = 0.0
         total_fees_paid = 0.0
@@ -104,7 +106,6 @@ class EventDrivenBacktester:
             # A. TÍNH TOÁN FUNDING RATE (Mỗi chu kỳ 8H: 00:00, 08:00, 16:00 UTC)
             # -------------------------------------------------------------
             if current_position is not None:
-                # Nếu bước thời gian chuyển giao qua mốc 0h, 8h hoặc 16h
                 if ts.hour in (0, 8, 16):
                     pos_val = current_position["units"] * closes[i]
                     if current_position["side"] == "BUY":
@@ -125,29 +126,53 @@ class EventDrivenBacktester:
                 units = current_position["units"]
                 entry_fee = current_position["entry_fee"]
                 accumulated_funding = current_position["accumulated_funding"]
+                sl_price = current_position.get("stop_loss_price")
+                tp_price = current_position.get("take_profit_price")
 
                 exit_triggered = False
                 exit_price = 0.0
                 exit_reason = ""
 
                 if side == "BUY":
-                    # Khẩn cấp Stop Loss (Disaster SL 6.0 * ATR)
-                    if next_low <= (entry_price - atrs[i] * 6.0):
-                        exit_price = (entry_price - atrs[i] * 6.0) * (1 - self.slippage_rate)
+                    # 1. Stop Loss
+                    if sl_price is not None and next_low <= sl_price:
+                        exit_price = min(next_open, sl_price) * (1 - self.slippage_rate)
                         exit_triggered = True
-                        exit_reason = "EMERGENCY_SL"
-                    # Thoát lệnh chính: Tín hiệu đảo chiều xu hướng (Reversal)
-                    elif signals[i] == SignalType.SELL.value:
+                        exit_reason = "STOP_LOSS"
+                    # 2. Take Profit
+                    elif tp_price is not None and next_high >= tp_price:
+                        exit_price = tp_price * (1 - self.slippage_rate)
+                        exit_triggered = True
+                        exit_reason = "TAKE_PROFIT"
+                    # 3. Strategy Channel Exit Signal (Donchian / Regime)
+                    elif exit_longs[i]:
+                        exit_price = next_open * (1 - self.slippage_rate)
+                        exit_triggered = True
+                        exit_reason = "CHANNEL_EXIT"
+                    # 4. Reversal to Short
+                    elif signals[i] == "SELL":
                         exit_price = next_open * (1 - self.slippage_rate)
                         exit_triggered = True
                         exit_reason = "REVERSAL"
 
                 elif side == "SELL":
-                    if next_high >= (entry_price + atrs[i] * 6.0):
-                        exit_price = (entry_price + atrs[i] * 6.0) * (1 + self.slippage_rate)
+                    # 1. Stop Loss
+                    if sl_price is not None and next_high >= sl_price:
+                        exit_price = max(next_open, sl_price) * (1 + self.slippage_rate)
                         exit_triggered = True
-                        exit_reason = "EMERGENCY_SL"
-                    elif signals[i] == SignalType.BUY.value:
+                        exit_reason = "STOP_LOSS"
+                    # 2. Take Profit
+                    elif tp_price is not None and next_low <= tp_price:
+                        exit_price = tp_price * (1 + self.slippage_rate)
+                        exit_triggered = True
+                        exit_reason = "TAKE_PROFIT"
+                    # 3. Strategy Channel Exit Signal (Donchian / Regime)
+                    elif exit_shorts[i]:
+                        exit_price = next_open * (1 + self.slippage_rate)
+                        exit_triggered = True
+                        exit_reason = "CHANNEL_EXIT"
+                    # 4. Reversal to Long
+                    elif signals[i] == "BUY":
                         exit_price = next_open * (1 + self.slippage_rate)
                         exit_triggered = True
                         exit_reason = "REVERSAL"
@@ -162,7 +187,6 @@ class EventDrivenBacktester:
                         gross_pnl = (entry_price - exit_price) * units
 
                     net_pnl = gross_pnl - (entry_fee + exit_fee) - accumulated_funding
-                    # Cập nhật tiền mặt thực tế (lưu ý entry_fee đã bị trừ lúc mở)
                     equity += gross_pnl - exit_fee
 
                     self.risk_manager.record_closed_trade_pnl(net_pnl, equity)
@@ -192,7 +216,7 @@ class EventDrivenBacktester:
                 sig = signals[i]
                 atr = atrs[i]
 
-                if sig in (SignalType.BUY.value, SignalType.SELL.value) and not np.isnan(atr):
+                if sig in ("BUY", "SELL") and not np.isnan(atr):
                     risk_assessment = self.risk_manager.evaluate_order(
                         symbol=symbol,
                         side=sig,
@@ -205,7 +229,7 @@ class EventDrivenBacktester:
 
                     if risk_assessment.allowed and risk_assessment.position_size > 0:
                         units = risk_assessment.position_size
-                        if sig == SignalType.BUY.value:
+                        if sig == "BUY":
                             exec_price = next_open * (1 + self.slippage_rate)
                         else:
                             exec_price = next_open * (1 - self.slippage_rate)
@@ -219,7 +243,9 @@ class EventDrivenBacktester:
                             "entry_price": exec_price,
                             "units": units,
                             "entry_fee": entry_fee,
-                            "accumulated_funding": 0.0
+                            "accumulated_funding": 0.0,
+                            "stop_loss_price": risk_assessment.stop_loss_price,
+                            "take_profit_price": risk_assessment.take_profit_price
                         }
 
             # Lưu Equity Curve
@@ -286,7 +312,7 @@ class EventDrivenBacktester:
 
         equity_df = pd.DataFrame(equity_curve).set_index("timestamp")
 
-        # 2. Tính toán báo cáo chỉ số định lượng
+        # Tính toán báo cáo chỉ số định lượng
         metrics = self._calculate_metrics(df, equity_df, trades, total_fees_paid, total_funding_paid)
         return metrics, equity_df, trades
 
@@ -300,55 +326,55 @@ class EventDrivenBacktester:
     ) -> BacktestMetrics:
         final_equity = equity_df["equity"].iloc[-1]
         net_profit = final_equity - self.initial_capital
-        total_return_pct = (net_profit / self.initial_capital) * 100
+        total_return_pct = (net_profit / self.initial_capital) * 100.0
 
-        # Benchmark return (Buy & Hold)
-        first_close = raw_df["close"].iloc[0]
-        last_close = raw_df["close"].iloc[-1]
-        benchmark_return_pct = ((last_close - first_close) / first_close) * 100
+        # Benchmark Buy & Hold
+        first_price = raw_df["close"].iloc[0]
+        last_price = raw_df["close"].iloc[-1]
+        benchmark_return_pct = ((last_price - first_price) / first_price) * 100.0
 
-        # Số năm
-        time_diff = raw_df.index[-1] - raw_df.index[0]
-        years = max(time_diff.total_seconds() / (365.25 * 86400), 0.01)
+        # Số năm thực tế
+        start_date = equity_df.index[0]
+        end_date = equity_df.index[-1]
+        duration_days = (end_date - start_date).total_seconds() / 86400.0
+        duration_years = max(duration_days / 365.25, 0.01)
 
-        if final_equity > 0:
-            cagr = ((final_equity / self.initial_capital) ** (1 / years) - 1) * 100
-        else:
-            cagr = -100.0
+        cagr_pct = (((final_equity / self.initial_capital) ** (1.0 / duration_years)) - 1.0) * 100.0
 
-        daily_equity = equity_df["equity"].resample("1D").last().dropna()
-        daily_returns = daily_equity.pct_change().dropna()
+        # Lợi nhuận theo chu kỳ nến để tính Sharpe & Sortino (khung nến resampled)
+        returns = equity_df["equity"].pct_change().dropna()
+        # Chuẩn hóa về chu kỳ năm (4H thì 1 ngày có 6 nến, 1 năm ~ 2190 nến)
+        annual_factor = np.sqrt(2190)
 
-        if len(daily_returns) > 1 and daily_returns.std() > 0:
-            sharpe = (daily_returns.mean() / daily_returns.std()) * np.sqrt(365)
-            downside_returns = daily_returns[daily_returns < 0]
-            downside_std = downside_returns.std()
-            sortino = (daily_returns.mean() / downside_std * np.sqrt(365)) if downside_std > 0 else sharpe
-        else:
-            sharpe = 0.0
-            sortino = 0.0
+        mean_return = returns.mean()
+        std_return = returns.std()
+        sharpe_ratio = (mean_return / (std_return + 1e-9)) * annual_factor if std_return > 0 else 0.0
 
-        cummax = equity_df["equity"].cummax()
-        drawdowns = (equity_df["equity"] - cummax) / cummax
-        max_drawdown_pct = abs(drawdowns.min()) * 100
+        negative_returns = returns[returns < 0]
+        downside_std = negative_returns.std()
+        sortino_ratio = (mean_return / (downside_std + 1e-9)) * annual_factor if downside_std > 0 else 0.0
 
-        calmar = (cagr / max_drawdown_pct) if max_drawdown_pct > 0 else 0.0
+        # Max Drawdown
+        running_max = equity_df["equity"].cummax()
+        drawdown = (equity_df["equity"] - running_max) / running_max
+        max_drawdown_pct = abs(drawdown.min()) * 100.0
+
+        calmar_ratio = cagr_pct / max_drawdown_pct if max_drawdown_pct > 0 else 0.0
 
         total_trades = len(trades)
         winning_trades = len([t for t in trades if t.net_pnl > 0])
-        losing_trades = len([t for t in trades if t.net_pnl <= 0])
-        win_rate = (winning_trades / total_trades * 100) if total_trades > 0 else 0.0
+        losing_trades = len([t for t in trades if t.net_pnl < 0])
+        win_rate_pct = (winning_trades / total_trades * 100.0) if total_trades > 0 else 0.0
 
-        gross_profit = sum(t.net_pnl for t in trades if t.net_pnl > 0)
-        gross_loss = abs(sum(t.net_pnl for t in trades if t.net_pnl < 0))
-        profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else (99.0 if gross_profit > 0 else 0.0)
+        gross_wins = sum(t.net_pnl for t in trades if t.net_pnl > 0)
+        gross_losses = abs(sum(t.net_pnl for t in trades if t.net_pnl < 0))
+        profit_factor = (gross_wins / gross_losses) if gross_losses > 0 else (99.0 if gross_wins > 0 else 0.0)
 
-        avg_win = (gross_profit / winning_trades) if winning_trades > 0 else 0.0
-        avg_loss = (gross_loss / losing_trades) if losing_trades > 0 else 0.0
+        avg_trade_pnl = (sum(t.net_pnl for t in trades) / total_trades) if total_trades > 0 else 0.0
+
+        avg_win = (gross_wins / winning_trades) if winning_trades > 0 else 0.0
+        avg_loss = (gross_losses / losing_trades) if losing_trades > 0 else 0.0
         payoff_ratio = (avg_win / avg_loss) if avg_loss > 0 else 0.0
-
-        total_net_pnl = sum(t.net_pnl for t in trades)
-        avg_trade_pnl = total_net_pnl / total_trades if total_trades > 0 else 0.0
 
         return BacktestMetrics(
             initial_capital=self.initial_capital,
@@ -356,15 +382,15 @@ class EventDrivenBacktester:
             net_profit=net_profit,
             total_return_pct=total_return_pct,
             benchmark_return_pct=benchmark_return_pct,
-            cagr_pct=cagr,
-            sharpe_ratio=sharpe,
-            sortino_ratio=sortino,
+            cagr_pct=cagr_pct,
+            sharpe_ratio=sharpe_ratio,
+            sortino_ratio=sortino_ratio,
             max_drawdown_pct=max_drawdown_pct,
-            calmar_ratio=calmar,
+            calmar_ratio=calmar_ratio,
             total_trades=total_trades,
             winning_trades=winning_trades,
             losing_trades=losing_trades,
-            win_rate_pct=win_rate,
+            win_rate_pct=win_rate_pct,
             profit_factor=profit_factor,
             avg_trade_pnl=avg_trade_pnl,
             payoff_ratio=payoff_ratio,

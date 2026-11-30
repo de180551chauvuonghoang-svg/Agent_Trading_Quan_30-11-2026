@@ -16,26 +16,27 @@ class OrderRiskAssessment:
 class RiskManager:
     """
     Trọng tài độc lập quản trị rủi ro định lượng:
-    - Position Sizing theo ATR và Fixed Fractional (1% vốn)
-    - Circuit Breaker tự ngắt khi lỗ quá 3% trong ngày
-    - Kiểm soát số lượng lệnh đồng thời (Max Concurrent Positions)
-    - Tích hợp Hard News Blackout Guard
+    - Volatility-Targeted Position Sizing theo ATR và Fixed Fractional Risk (0.75% - 1.0% vốn).
+    - Giới hạn đòn bẩy danh nghĩa tối đa (Max Notional Leverage <= 1.5x - 2.0x Equity).
+    - Circuit Breaker tự ngắt khi lỗ quá 3% trong ngày.
+    - Kiểm soát số lượng lệnh đồng thời (Max Concurrent Positions).
+    - Tích hợp Hard News Blackout Guard.
     """
     def __init__(
         self,
         max_risk_per_trade: Optional[float] = None,
         daily_max_drawdown: Optional[float] = None,
         max_concurrent_trades: Optional[int] = None,
-        atr_multiplier_sl: float = 3.5,
-        atr_multiplier_tp: float = 8.0,
-        capital_allocation_pct: float = 0.95,
+        atr_multiplier_sl: float = 3.0,
+        atr_multiplier_tp: float = 6.0,
+        max_leverage: float = 1.5,
     ):
-        self.max_risk_per_trade = max_risk_per_trade or settings.max_account_risk_per_trade
-        self.daily_max_drawdown = daily_max_drawdown or settings.daily_max_drawdown
-        self.max_concurrent_trades = max_concurrent_trades or settings.max_concurrent_trades
+        self.max_risk_per_trade = max_risk_per_trade if max_risk_per_trade is not None else settings.max_account_risk_per_trade
+        self.daily_max_drawdown = daily_max_drawdown if daily_max_drawdown is not None else settings.daily_max_drawdown
+        self.max_concurrent_trades = max_concurrent_trades if max_concurrent_trades is not None else settings.max_concurrent_trades
         self.atr_multiplier_sl = atr_multiplier_sl
         self.atr_multiplier_tp = atr_multiplier_tp
-        self.capital_allocation_pct = capital_allocation_pct
+        self.max_leverage = max_leverage
 
         # Trạng thái theo dõi Daily Drawdown
         self._current_date: date = datetime.now(timezone.utc).date()
@@ -47,7 +48,6 @@ class RiskManager:
         dt = now or datetime.now(timezone.utc)
         current_day = dt.date()
         if current_day != self._current_date:
-            logger.info(f"Khởi động ngày mới ({current_day}). Reset Daily Drawdown tracker...")
             self._current_date = current_day
             self._daily_starting_equity = current_equity
             self._daily_realized_pnl = 0.0
@@ -77,6 +77,11 @@ class RiskManager:
     ) -> OrderRiskAssessment:
         """
         Đánh giá và cấp phép/từ chối lệnh trước khi gửi vào Execution Layer.
+        Áp dụng Volatility-Targeted Position Sizing:
+        - Risk Capital = Equity * max_risk_per_trade
+        - SL Distance = ATR * atr_multiplier_sl
+        - Position Units = Risk Capital / SL Distance
+        - Capped by Max Leverage (Units * Price <= Equity * max_leverage)
         """
         # 1. Kiểm tra Circuit Breaker
         if self._circuit_breaker_active:
@@ -112,10 +117,10 @@ class RiskManager:
             )
 
         # 4. Tính toán Stop-Loss và Take-Profit động theo ATR
-        if atr <= 0 or current_price <= 0:
+        if atr <= 0 or current_price <= 0 or account_equity <= 0:
             return OrderRiskAssessment(
                 allowed=False,
-                reason="ATR hoặc Giá hiện tại không hợp lệ",
+                reason="ATR, Giá hiện tại hoặc Vốn không hợp lệ",
                 position_size=0.0,
                 stop_loss_price=0.0,
                 take_profit_price=0.0,
@@ -132,16 +137,25 @@ class RiskManager:
             stop_loss = current_price + sl_distance
             take_profit = current_price - tp_distance
 
-        # 5. Position Sizing tối ưu theo tỷ trọng vốn phân bổ (Target Allocation)
-        target_capital = account_equity * self.capital_allocation_pct
-        position_units = target_capital / current_price
-        risk_amount_usd = position_units * sl_distance
+        # 5. Volatility-Targeted Position Sizing (Fixed Fractional Risk)
+        # Giới hạn rủi ro tài khoản tối đa mỗi lệnh (ví dụ 1.0% equity)
+        risk_capital = account_equity * self.max_risk_per_trade
+        position_units = risk_capital / sl_distance
+
+        # Giới hạn đòn bẩy danh nghĩa tối đa (Max Leverage, ví dụ 1.5x hoặc 2.0x)
+        max_notional_allowed = account_equity * self.max_leverage
+        current_notional = position_units * current_price
+
+        if current_notional > max_notional_allowed:
+            position_units = max_notional_allowed / current_price
+
+        actual_risk_amount = position_units * sl_distance
 
         return OrderRiskAssessment(
             allowed=True,
-            reason="Hợp lệ và đã qua kiểm duyệt rủi ro",
+            reason="Hợp lệ và đã qua kiểm duyệt rủi ro biến động (Volatility-Targeted)",
             position_size=round(position_units, 6),
             stop_loss_price=round(stop_loss, 2),
             take_profit_price=round(take_profit, 2),
-            risk_amount_usd=round(risk_amount_usd, 2)
+            risk_amount_usd=round(actual_risk_amount, 2)
         )
