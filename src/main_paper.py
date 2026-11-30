@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 import signal
 import sys
 from datetime import datetime, timezone, time, timedelta
@@ -126,11 +127,15 @@ class PaperTradingOrchestrator:
 
         # 1. Kết nối Redis In-Memory Bus
         try:
-            self._redis_client = await get_redis_client()
+            client = await get_redis_client()
+            await asyncio.wait_for(client.ping(), timeout=1.0)
+            self._redis_client = client
             self.news_filter.redis_client = self._redis_client
             logger.info("Kết nối Redis In-Memory Bus thành công.")
-        except Exception as e:
-            logger.warning(f"Không thể kết nối Redis, chạy chế độ fallback in-memory: {e}")
+        except Exception:
+            self._redis_client = None
+            self.news_filter.redis_client = None
+            logger.info("Không phát hiện Redis daemon (127.0.0.1:6379), hệ thống tự động chạy chế độ Standalone In-Memory & SQLite.")
 
         # 2. Khởi tạo SQLite Store (WAL Mode) & Liên kết Web API Orchestrator
         try:
@@ -545,14 +550,32 @@ class PaperTradingOrchestrator:
                 logger.error(f"Lỗi cập nhật lịch kinh tế: {e}")
 
     async def _kill_switch_watcher_loop(self):
-        """Lắng nghe tín hiệu ngắt mạch khẩn cấp toàn hệ thống."""
+        """Lắng nghe tín hiệu ngắt mạch khẩn cấp toàn hệ thống qua cờ file hoặc Redis."""
+        flag_path = Path("data/kill_switch.flag")
         while self._running:
             try:
-                await asyncio.sleep(5.0)
+                await asyncio.sleep(2.0)
+                # 1. Kiểm tra cờ file cục bộ (Hỗ trợ Standalone không cần Redis)
+                if flag_path.exists():
+                    logger.critical("NHẬN TÍN HIỆU KILL-SWITCH TỪ CỜ FILE! ĐÓNG SẠCH TOÀN BỘ VỊ THẾ TRÊN CẢ CRYPTO VÀ MT5...")
+                    try:
+                        flag_path.unlink()
+                    except Exception:
+                        pass
+                    if self.enable_crypto:
+                        await self.crypto_executor.emergency_kill_switch_close_all()
+                    if self.enable_gold:
+                        await self.gold_executor.emergency_close_all_gold()
+
+                    await self.alert_bot.notify_kill_switch("Kích hoạt khẩn cấp qua file cờ data/kill_switch.flag")
+                    self.stop()
+                    break
+
+                # 2. Kiểm tra qua Redis (nếu Redis khả dụng)
                 if self._redis_client:
                     val = await self._redis_client.get("system:kill_switch")
                     if val and val.decode("utf-8").lower() in ("true", "1", "yes"):
-                        logger.critical("NHẬN TÍN HIỆU KILL-SWITCH! ĐÓNG SẠCH TOÀN BỘ VỊ THẾ TRÊN CẢ CRYPTO VÀ MT5...")
+                        logger.critical("NHẬN TÍN HIỆU KILL-SWITCH QUA REDIS! ĐÓNG SẠCH TOÀN BỘ VỊ THẾ TRÊN CẢ CRYPTO VÀ MT5...")
                         if self.enable_crypto:
                             await self.crypto_executor.emergency_kill_switch_close_all()
                         if self.enable_gold:
@@ -565,7 +588,7 @@ class PaperTradingOrchestrator:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.error(f"Lỗi Kill-Switch watcher: {e}")
+                logger.debug(f"Kill-Switch watcher: {e}")
                 await asyncio.sleep(5.0)
 
     async def _daily_summary_loop(self):

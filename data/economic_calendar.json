@@ -1,0 +1,34 @@
+[
+  {
+    "title": "Non-Farm Employment Change",
+    "country": "USD",
+    "date": "2026-12-04T08:30:00-05:00",
+    "impact": "High",
+    "forecast": "180K",
+    "previous": "150K"
+  },
+  {
+    "title": "Average Hourly Earnings m/m",
+    "country": "USD",
+    "date": "2026-12-04T08:30:00-05:00",
+    "impact": "Medium",
+    "forecast": "0.3%",
+    "previous": "0.4%"
+  },
+  {
+    "title": "German Prelim CPI m/m",
+    "country": "EUR",
+    "date": "2026-12-02T08:00:00-05:00",
+    "impact": "High",
+    "forecast": "0.1%",
+    "previous": "0.0%"
+  },
+  {
+    "title": "FOMC Statement",
+    "country": "ALL",
+    "date": "2026-12-09T14:00:00-05:00",
+    "impact": "High",
+    "forecast": "",
+    "previous": ""
+  }
+]
