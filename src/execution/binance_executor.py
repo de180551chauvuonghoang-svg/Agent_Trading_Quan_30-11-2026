@@ -356,3 +356,163 @@ class BinanceFuturesExecutor:
             return await _execute(client)
         async with httpx.AsyncClient() as async_client:
             return await _execute(async_client)
+
+    async def update_stop_loss_market(
+        self,
+        symbol: str,
+        side: str,
+        new_stop_price: float,
+        client: Optional[httpx.AsyncClient] = None
+    ) -> Dict[str, Any]:
+        """
+        Cập nhật Stop Loss trên sàn Binance Futures:
+        Hủy bỏ các lệnh STOP_MARKET cũ của symbol và đặt lại lệnh STOP_MARKET với stopPrice mới.
+        """
+        symbol = symbol.upper()
+        # 1. Hủy các lệnh STOP_MARKET hiện tại của symbol
+        await self.cancel_all_orders_for_symbol(symbol, client=client)
+        # 2. Đặt lệnh STOP_MARKET mới
+        return await self.place_stop_loss_market(symbol, side, new_stop_price, client=client)
+
+    async def manage_position_v36(
+        self,
+        symbol: str,
+        current_price: float,
+        high_price: float,
+        low_price: float,
+        atr: float,
+        is_new_extreme_close: bool,
+        tracking_state: Dict[str, Any],
+        client: Optional[httpx.AsyncClient] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Quản trị vị thế theo Alpha v3.6:
+        1. Cập nhật Highest High / Lowest Low.
+        2. Dời Breakeven (khi profit >= +1.5R): Move SL về Entry Price (+ fee buffer).
+        3. Pyramiding (khi profit >= +1.5R & chưa nhồi & nến đóng phá đỉnh/đáy mới):
+           Mở thêm 50% khối lượng với clientOrderId kết thúc bằng _PYR.
+        4. Chandelier Trailing Stop (khi profit >= +3.0R):
+           Ratchet SL 1 chiều: Long = Highest High - 2.0 * ATR; Short = Lowest Low + 2.0 * ATR.
+        """
+        if not settings.enable_v36_features:
+            return []
+
+        actions = []
+        symbol = symbol.upper()
+        side = tracking_state.get("side", "BUY").upper()
+        entry_price = float(tracking_state.get("entry_price", current_price))
+        initial_sl = float(tracking_state.get("initial_sl", tracking_state.get("stop_loss_price", 0.0)))
+        initial_r = float(tracking_state.get("initial_r", abs(entry_price - initial_sl)))
+        if initial_r <= 0:
+            initial_r = abs(entry_price - initial_sl) if abs(entry_price - initial_sl) > 0 else (entry_price * 0.01)
+            tracking_state["initial_r"] = initial_r
+
+        # Cập nhật Extreme Prices
+        current_highest = float(tracking_state.get("highest_high", high_price))
+        current_lowest = float(tracking_state.get("lowest_low", low_price))
+        tracking_state["highest_high"] = max(current_highest, high_price)
+        tracking_state["lowest_low"] = min(current_lowest, low_price)
+
+        # Tính R-multiple hiện tại
+        if side == "BUY":
+            current_r = (current_price - entry_price) / initial_r
+        else:
+            current_r = (entry_price - current_price) / initial_r
+
+        current_sl = float(tracking_state.get("current_sl", initial_sl))
+
+        # Bước 1: Dời Breakeven (+1.5R)
+        if current_r >= settings.pyramid_r_threshold and not tracking_state.get("is_breakeven_moved", False):
+            fee_buffer = 0.001  # 0.1% buffer bù phí taker
+            be_price = entry_price * (1.0 + fee_buffer) if side == "BUY" else entry_price * (1.0 - fee_buffer)
+            better_sl = be_price > current_sl if side == "BUY" else be_price < current_sl
+            if better_sl:
+                logger.info(f"🛡️ [V3.6 BREAKEVEN] {symbol} {side} đạt {current_r:.2f}R >= 1.5R -> Dời SL về Breakeven ${be_price:,.4f}")
+                await self.update_stop_loss_market(symbol, side, be_price, client=client)
+                tracking_state["is_breakeven_moved"] = True
+                tracking_state["current_sl"] = be_price
+                actions.append({
+                    "action": "BREAKEVEN",
+                    "symbol": symbol,
+                    "side": side,
+                    "new_sl": be_price,
+                    "r_multiple": current_r,
+                })
+
+        # Bước 2: Pyramiding (+1.5R & new extreme close & chưa nhồi)
+        if (
+            current_r >= settings.pyramid_r_threshold
+            and not tracking_state.get("is_pyramided", False)
+            and is_new_extreme_close
+        ):
+            base_qty = float(tracking_state.get("quantity", tracking_state.get("units", 0.0)))
+            pyr_qty = round(base_qty * settings.pyramid_size_mult, 4)
+            if pyr_qty > 0:
+                base_cid = str(tracking_state.get("client_order_id", tracking_state.get("cid", f"V36_{symbol[:4]}")))
+                pyr_cid = f"{base_cid[:24]}_PYR"
+                logger.info(f"🚀 [V3.6 PYRAMID] {symbol} {side} đạt {current_r:.2f}R + Đóng nến phá đỉnh/đáy mới -> Nhồi thêm 50% ({pyr_qty}) [CID: {pyr_cid}]")
+                try:
+                    order_params = self._sign_params({
+                        "symbol": symbol,
+                        "side": side,
+                        "type": "MARKET",
+                        "quantity": pyr_qty,
+                        "newClientOrderId": pyr_cid
+                    })
+                    headers = self._get_headers()
+                    url = f"{self.base_url}/fapi/v1/order"
+
+                    async def _post_pyr(c: httpx.AsyncClient):
+                        return await c.post(url, params=order_params, headers=headers, timeout=10.0)
+
+                    if client:
+                        resp = await _post_pyr(client)
+                    else:
+                        async with httpx.AsyncClient() as ac:
+                            resp = await _post_pyr(ac)
+
+                    resp.raise_for_status()
+                    tracking_state["is_pyramided"] = True
+                    tracking_state["pyramid_quantity"] = pyr_qty
+                    tracking_state["total_quantity"] = base_qty + pyr_qty
+                    actions.append({
+                        "action": "PYRAMID",
+                        "symbol": symbol,
+                        "side": side,
+                        "pyramid_quantity": pyr_qty,
+                        "price": current_price,
+                        "client_order_id": pyr_cid,
+                    })
+                except Exception as pyr_err:
+                    logger.error(f"Lỗi khi đặt lệnh Pyramid cho {symbol}: {pyr_err}")
+
+        # Bước 3: Chandelier Trailing Stop (+3.0R)
+        if current_r >= settings.chandelier_r_threshold and atr > 0:
+            if side == "BUY":
+                trail_sl = tracking_state["highest_high"] - settings.chandelier_atr_mult * atr
+                if trail_sl > tracking_state.get("current_sl", 0.0):
+                    logger.info(f"✨ [V3.6 CHANDELIER] {symbol} BUY đạt {current_r:.2f}R >= 3.0R -> Nâng Trailing SL lên ${trail_sl:,.4f} (HH: {tracking_state['highest_high']})")
+                    await self.update_stop_loss_market(symbol, side, trail_sl, client=client)
+                    tracking_state["current_sl"] = trail_sl
+                    actions.append({
+                        "action": "CHANDELIER",
+                        "symbol": symbol,
+                        "side": side,
+                        "new_sl": trail_sl,
+                        "r_multiple": current_r,
+                    })
+            else:
+                trail_sl = tracking_state["lowest_low"] + settings.chandelier_atr_mult * atr
+                if trail_sl < tracking_state.get("current_sl", 99999999.0):
+                    logger.info(f"✨ [V3.6 CHANDELIER] {symbol} SELL đạt {current_r:.2f}R >= 3.0R -> Hạ Trailing SL xuống ${trail_sl:,.4f} (LL: {tracking_state['lowest_low']})")
+                    await self.update_stop_loss_market(symbol, side, trail_sl, client=client)
+                    tracking_state["current_sl"] = trail_sl
+                    actions.append({
+                        "action": "CHANDELIER",
+                        "symbol": symbol,
+                        "side": side,
+                        "new_sl": trail_sl,
+                        "r_multiple": current_r,
+                    })
+
+        return actions

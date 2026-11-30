@@ -40,7 +40,7 @@ class Settings(BaseSettings):
     binance_ws_live_url: str = Field(default="wss://fstream.binance.com")
     binance_ws_testnet_url: str = Field(default="wss://stream.binancefuture.com")
 
-    # Alpha v3.5 Portfolio Configuration
+    # Alpha v3.5 & v3.6 Portfolio Configuration
     portfolio_symbols: list[str] = Field(
         default=["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"],
         description="5 cặp tài sản trong danh mục chính thức"
@@ -56,20 +56,32 @@ class Settings(BaseSettings):
     news_buffer_after_min: int = Field(default=15, description="Mở khóa sau tin đỏ (phút)")
     news_cache_ttl_sec: int = Field(default=3600 * 4, description="TTL cache lịch tin tức trong Redis (giây)")
 
-    # Risk Management & Circuit Breaker
-    max_account_risk_per_trade: float = Field(default=0.01, description="1% rủi ro tài khoản / lệnh")
-    daily_max_drawdown: float = Field(default=0.03, description="Ngắt mạch khẩn cấp khi lỗ 3% trong ngày")
+    # Risk Management & Circuit Breaker (Alpha v3.6 specs)
+    max_account_risk_per_trade: float = Field(default=0.012, description="1.20% rủi ro tài khoản / lệnh")
+    daily_max_drawdown: float = Field(default=0.04, description="Ngắt mạch khẩn cấp khi lỗ 4% trong ngày")
     max_concurrent_trades: int = Field(default=3)
+    max_portfolio_leverage: float = Field(default=3.5, description="Đòn bẩy tối đa danh mục 3.5x")
     state_reconciliation_interval_sec: int = Field(default=30)
+
+    # Alpha v3.6 Scaling & Pyramiding & Chandelier Parameters
+    enable_v36_features: bool = Field(default=True, description="Kích hoạt tính năng Alpha v3.6 (Breakeven, Pyramid, Chandelier)")
+    pyramid_r_threshold: float = Field(default=1.5, description="Ngưỡng lợi nhuận +1.5R để dời Breakeven & cho phép Pyramiding")
+    pyramid_size_mult: float = Field(default=0.5, description="Tỷ lệ quy mô lệnh nhồi (50% lệnh gốc)")
+    chandelier_r_threshold: float = Field(default=3.0, description="Ngưỡng lợi nhuận +3.0R để kích hoạt Chandelier Trailing")
+    chandelier_atr_mult: float = Field(default=2.0, description="Hệ số ATR Trailing Stop (2.0x ATR)")
 
     # MT5 Execution Bridge (Windows Node)
     mt5_bridge_tick_sub_endpoint: str = Field(default="tcp://127.0.0.1:5556", description="ZeroMQ PUB/SUB stream tick")
     mt5_bridge_order_rest_url: str = Field(default="http://127.0.0.1:8000", description="FastAPI REST endpoint gửi lệnh")
     mt5_bridge_auth_token: str = Field(default="")
 
-    # Dual-Market Configuration
+    # Dual-Market Configuration & MT5 Gatekept Symbols
     enable_crypto: bool = Field(default=True, description="Kích hoạt thị trường Crypto (Binance)")
     enable_gold: bool = Field(default=True, description="Kích hoạt thị trường Vàng XAUUSD (MT5)")
+    mt5_symbols: list[str] = Field(
+        default=["XAUUSD"],
+        description="Danh sách symbols MT5 vượt qua Gatekeeping (XAUUSD đạt chuẩn; USTEC & USDJPY bị loại)"
+    )
 
     # MT5 Direct Connection Credentials & Parameters
     mt5_account: Optional[int] = Field(default=None, description="MT5 Account Number / Login")
@@ -78,7 +90,7 @@ class Settings(BaseSettings):
     mt5_path: Optional[str] = Field(default="C:/Program Files/MetaTrader 5/terminal64.exe", description="Đường dẫn file terminal64.exe")
     gold_symbol: str = Field(default="XAUUSD", description="Symbol Vàng trên MT5")
     gold_magic_number: int = Field(default=202604, description="Magic number nhận diện lệnh của bot")
-    gold_risk_per_trade: float = Field(default=0.0075, description="0.75% rủi ro tài khoản cho mỗi lệnh Vàng")
+    gold_risk_per_trade: float = Field(default=0.012, description="1.20% rủi ro tài khoản cho mỗi lệnh Vàng (Alpha v3.6)")
 
     # Macro LLM (Soft Filter)
     gemini_api_key: Optional[str] = Field(default="", description="Google AI Studio API Key")

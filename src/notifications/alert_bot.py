@@ -151,3 +151,43 @@ class AlertBot:
             fields=fields
         )
         await self._send_telegram(f"🛑 *EMERGENCY KILL-SWITCH ACTIVATED*\nReason: {reason}\nAll positions wiped!")
+
+    async def notify_v36_action(self, action: str, symbol: str, details: Dict[str, Any]) -> None:
+        """Thông báo sự kiện quản trị vị thế Alpha v3.6 (Breakeven, Pyramiding, Chandelier)."""
+        action = action.upper()
+        if action == "BREAKEVEN":
+            title = f"🛡️ [ALPHA V3.6] BREAKEVEN MOVED: {symbol}"
+            desc = f"Vị thế đã đạt lợi nhuận >= +1.5R. Stop Loss đã được dời an toàn về hòa vốn (Breakeven)."
+            color = DiscordNotifier.COLOR_BLUE
+            fields = [
+                {"name": "Symbol", "value": symbol, "inline": True},
+                {"name": "Side", "value": str(details.get("side", "")), "inline": True},
+                {"name": "New Stop Loss", "value": f"${details.get('new_sl', 0.0):,.4f}", "inline": True},
+                {"name": "R-Multiple", "value": f"+{details.get('r_multiple', 1.5):.2f}R", "inline": True},
+            ]
+        elif action == "PYRAMID":
+            title = f"🚀 [ALPHA V3.6] PYRAMID ORDER PLACED: {symbol}"
+            desc = f"Vị thế đạt >= +1.5R và nến 4H đóng phá đỉnh/đáy mới. Kích hoạt nhồi thêm 50% khối lượng!"
+            color = DiscordNotifier.COLOR_GREEN
+            fields = [
+                {"name": "Symbol", "value": symbol, "inline": True},
+                {"name": "Pyramid Size", "value": str(details.get("pyramid_quantity") or details.get("volume", "")), "inline": True},
+                {"name": "Fill Price", "value": f"${details.get('price', 0.0):,.4f}", "inline": True},
+                {"name": "Order ID / Ticket", "value": f"`{details.get('client_order_id') or details.get('ticket', '')}`", "inline": False},
+            ]
+        elif action == "CHANDELIER":
+            title = f"✨ [ALPHA V3.6] CHANDELIER TRAILING RATCHET: {symbol}"
+            desc = f"Vị thế đạt siêu lợi nhuận >= +3.0R. Nâng chặn lãi bằng Chandelier Trailing Stop (2.0x ATR)."
+            color = DiscordNotifier.COLOR_GREEN
+            fields = [
+                {"name": "Symbol", "value": symbol, "inline": True},
+                {"name": "Side", "value": str(details.get("side", "")), "inline": True},
+                {"name": "Ratchet SL", "value": f"${details.get('new_sl', 0.0):,.4f}", "inline": True},
+                {"name": "R-Multiple", "value": f"+{details.get('r_multiple', 3.0):.2f}R", "inline": True},
+            ]
+        else:
+            return
+
+        logger.info(f"V3.6 ALERT: {action} on {symbol} - {details}")
+        await self.discord.send_embed(title=title, description=desc, color=color, fields=fields)
+        await self._send_telegram(f"*{title}*\n" + "\n".join(f"{f['name']}: {f['value']}" for f in fields))

@@ -53,14 +53,17 @@ class MT5StateReconciler:
             # 2. Kiểm tra Orphan Position (Có trên MT5 nhưng local chưa có)
             for ticket, p in mt5_pos_map.items():
                 sym = p["symbol"]
-                if sym not in self.local_positions:
+                comment = str(p.get("comment", ""))
+                pos_key = f"{sym}_PYR" if "_PYR" in comment else sym
+
+                if pos_key not in self.local_positions:
                     report.is_synced = False
                     report.orphan_positions.append(ticket)
-                    action = f"[MT5 RECONCILER] Phát hiện Orphan Position {sym} (Ticket: {ticket}, {p['type']} {p['volume']} Lots). Đồng bộ vào local state."
+                    action = f"[MT5 RECONCILER] Phát hiện Orphan Position {pos_key} (Ticket: {ticket}, {p['type']} {p['volume']} Lots). Đồng bộ vào local state."
                     logger.warning(action)
                     report.actions_taken.append(action)
 
-                    self.local_positions[sym] = {
+                    self.local_positions[pos_key] = {
                         "ticket": ticket,
                         "symbol": sym,
                         "side": p["type"],
@@ -68,20 +71,22 @@ class MT5StateReconciler:
                         "lots": p["volume"],
                         "stop_loss": p["sl"],
                         "take_profit": p["tp"],
+                        "comment": comment,
+                        "is_pyramid": "_PYR" in comment,
                         "is_orphan": True,
                     }
 
             # 3. Kiểm tra Ghost Position (Local có nhưng MT5 đã đóng do chạm SL/TP)
-            for sym in list(self.local_positions.keys()):
-                local_p = self.local_positions[sym]
+            for pos_key in list(self.local_positions.keys()):
+                local_p = self.local_positions[pos_key]
                 local_ticket = local_p.get("ticket")
                 if local_ticket and local_ticket not in mt5_pos_map:
                     report.is_synced = False
                     report.ghost_positions.append(local_ticket)
-                    action = f"[MT5 RECONCILER] Phát hiện Ghost Position {sym} (Ticket: {local_ticket} đã tất toán trên MT5). Xóa khỏi local state."
+                    action = f"[MT5 RECONCILER] Phát hiện Ghost Position {pos_key} (Ticket: {local_ticket} đã tất toán trên MT5). Xóa khỏi local state."
                     logger.info(action)
                     report.actions_taken.append(action)
-                    del self.local_positions[sym]
+                    del self.local_positions[pos_key]
 
             # 4. Kiểm tra Missing Stop Loss cho các vị thế đang mở
             for ticket, p in mt5_pos_map.items():

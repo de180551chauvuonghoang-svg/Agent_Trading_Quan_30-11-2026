@@ -4,6 +4,7 @@ Hệ sinh thái giao dịch định lượng đa tài sản, chịu lỗi cao (f
 
 > 📘 **Tài liệu chiến lược & kết quả kiểm nghiệm:**
 > - [Kế hoạch kiến trúc hệ thống](docs/quant_trading_agent_plan.md)
+> - [Báo cáo Kiểm toán MT5 Multi-Asset & Gatekeeping Alpha v3.6 (2022–2026)](docs/backtest_results_mt5_multi_v36.md)
 > - [Báo cáo Kiểm toán Hợp nhất Toàn hệ thống (Crypto + Vàng MT5: 2022–2026)](docs/full_system_backtest_audit.md)
 > - [Báo cáo Đối đầu Alpha v3.5 vs. Alpha v3.6 Upgrade (Pyramiding + Chandelier)](docs/compare_v35_vs_v36.md)
 > - [Báo cáo so sánh Crypto Alpha v3.0 (1H) vs Alpha v3.5 (4H Multi-Asset)](docs/compare_v3_vs_v35.md)
@@ -40,16 +41,21 @@ Hệ sinh thái giao dịch định lượng đa tài sản, chịu lỗi cao (f
 - **Thiết kế:** Bollinger Bands (20, 2.2) + RSI(14) + Bộ lọc 4H ADX < 25 + Time-Stop 3h + Né Swap 20:45 UTC trên 100,000 nến 15m MT5.
 - **Kết luận định lượng:** Bị **BÁC BỎ (REJECT)** khỏi hệ sinh thái live do ma sát Bid-Ask Spread tích lũy ($1,624.75 qua 988 lệnh) và đặc tính bùng nổ xu hướng (fat-tail breakout) của Vàng CFD. Hệ thống giữ vững 100% chiến lược lõi 4H Option A. (Xem chi tiết tại [Báo cáo Alpha v4.0](docs/backtest_results_gold_scalp_v4.md)).
 
-### 1.4. Bản Nâng Cấp Alpha v3.6 (Trend Scaling + Risk-Free Pyramiding + Chandelier Trailing Stop)
-- **Cơ chế cốt lõi:**
-  - **Risk Scaling & Leverage:** Nâng Risk lên `1.20% Equity/lệnh`, nới trần Leverage lên `3.5x`.
-  - **Risk-Free Pyramiding:** Tự động dời SL về `Breakeven` (+ phí) khi lãi $\ge +1.5R$; nhồi thêm 1 lệnh (`50% volume`, SL `2.5x ATR`) khi nến đóng vượt đỉnh/đáy mới.
-  - **Chandelier Trailing Stop:** Kích hoạt bám đỉnh/đáy `2.0x ATR(14)` khi lãi $\ge +3.0R$ (ratchet một chiều), khóa chặt lợi nhuận sóng dài.
-- **Hiệu quả toàn hệ thống ($15,000 vốn ban đầu: 2022–2026):**
-  - Lợi nhuận tăng vọt từ **+43.45%** ($21,517.79) lên **+73.11%** (**$25,966.12** — lãi ròng **+$10,966.12**).
-  - Khớp thành công **81 lệnh nhồi Pyramid**.
-  - Sống sót qua Stress Test 1.5x ma sát: Lợi nhuận vẫn đạt **+59.03%** ($23,854.31) với Sharpe 0.88.
-  - Xem chi tiết tại [Báo cáo Alpha v3.6](docs/compare_v35_vs_v36.md) và [Interactive Tearsheet HTML](reports/compare_v35_vs_v36.html).
+### 1.5. Kiểm Chứng MT5 Multi-Asset & Cơ Chế Định Lượng Gatekeeping
+- **Mục tiêu:** Mở rộng danh mục MT5 lên 3 tài sản đa dạng (`XAUUSD` Vàng, `USTEC` Chỉ số Công nghệ Mỹ, `USDJPY` Tiền tệ Forex) dùng chung quỹ vốn `$5,000.00`.
+- **Kết quả Kiểm định & Tiêu chuẩn Gatekeeping:**
+  - `XAUUSD`: Net PnL **+$2,439.89**, Profit Factor **1.85** ($\ge 1.10$), Win Rate 38.52% (31 lần nhồi) -> **PASSED & CHÍNH THỨC PHÊ DUYỆT**.
+  - `USTEC`: Net PnL **-$716.79**, Profit Factor **0.74** ($< 1.10$) -> **REJECTED (BỊ LOẠI)** vì xu hướng Donchian 4H bị nhiễu do gáp phiên và biến động biên độ hẹp.
+  - `USDJPY`: Net PnL **-$298.27**, Profit Factor **0.89** ($< 1.10$) -> **REJECTED (BỊ LOẠI)** do chi phí swap âm và tỷ lệ false breakout cao.
+  - **Quyết định Triển khai Live/Paper Trading:** Áp dụng nghiêm ngặt nguyên tắc định lượng chống hindsight: `MT5_SYMBOLS` được khóa cứng là `["XAUUSD"]`.
+
+### 1.6. Đồng Bộ Toàn Bộ Alpha v3.6 Vào Live/Paper Trading Engine
+- **Quản trị rủi ro & Scaling:** Vốn rủi ro `1.20% Equity/lệnh`, trần Leverage `3.5x`.
+- **Thực thi Breakeven & Trailing:**
+  - Tự động dời SL về `Breakeven` khi lợi nhuận đạt $\ge +1.5R$.
+  - Mở thêm lệnh nhồi `50% volume` với mã tiền định `_PYR` khi đóng nến 4H phá vỡ đỉnh/đáy mới.
+  - Kích hoạt **Chandelier Trailing Stop** (`2.0x ATR`) khóa lãi một chiều (ratchet) khi lợi nhuận $\ge +3.0R$.
+- **Hệ thống Đối soát & Cảnh báo:** `StateReconciler` và `MT5StateReconciler` nhận diện các vị thế `_PYR` không gây xung đột, thông báo đa kênh Discord/Telegram tự động.
 
 ---
 

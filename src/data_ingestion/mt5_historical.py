@@ -85,6 +85,66 @@ class MT5HistoricalDownloader:
 
         raise RuntimeError("Không tìm thấy symbol Vàng (XAUUSD/GOLD) trên máy chủ MT5.")
 
+    def find_tech_symbol(self) -> str:
+        """Tự động phát hiện tên symbol Chỉ số Công nghệ Mỹ (US100 / USTEC / NAS100)."""
+        candidates = ["USTEC", "US100", "NAS100", "NQ", "USTECH100M", "NDX", "USTEC.a"]
+        for sym in candidates:
+            info = mt5.symbol_info(sym)
+            if info is not None:
+                mt5.symbol_select(sym, True)
+                logger.info(f"Đã phát hiện symbol Tech Index: {sym} (Contract Size: {info.trade_contract_size}, Digits: {info.digits})")
+                return sym
+
+        all_symbols = mt5.symbols_get()
+        if all_symbols:
+            for s in all_symbols:
+                name_upper = s.name.upper()
+                if "USTEC" in name_upper or "US100" in name_upper or "NAS100" in name_upper:
+                    mt5.symbol_select(s.name, True)
+                    logger.info(f"Đã phát hiện symbol Tech Index: {s.name}")
+                    return s.name
+
+        raise RuntimeError("Không tìm thấy symbol Tech Index (USTEC/US100/NAS100) trên máy chủ MT5.")
+
+    def find_forex_symbol(self, pair: str = "USDJPY") -> str:
+        """Tự động phát hiện tên symbol Forex (USDJPY)."""
+        candidates = [pair, f"{pair}m", f"{pair}.a", f"{pair}.raw", f"{pair}pro"]
+        for sym in candidates:
+            info = mt5.symbol_info(sym)
+            if info is not None:
+                mt5.symbol_select(sym, True)
+                logger.info(f"Đã phát hiện symbol Forex: {sym} (Contract Size: {info.trade_contract_size}, Digits: {info.digits})")
+                return sym
+
+        all_symbols = mt5.symbols_get()
+        if all_symbols:
+            for s in all_symbols:
+                if pair in s.name.upper():
+                    mt5.symbol_select(s.name, True)
+                    logger.info(f"Đã phát hiện symbol Forex: {s.name}")
+                    return s.name
+
+        raise RuntimeError(f"Không tìm thấy symbol {pair} trên máy chủ MT5.")
+
+    def get_symbol_specs(self, symbol: str) -> dict:
+        """Trích xuất toàn bộ thông số kỹ thuật (specs) từ MT5."""
+        info = mt5.symbol_info(symbol)
+        if info is None:
+            raise RuntimeError(f"Không lấy được thông tin symbol {symbol}")
+        return {
+            "symbol": symbol,
+            "contract_size": float(info.trade_contract_size),
+            "tick_value": float(info.trade_tick_value),
+            "tick_size": float(info.trade_tick_size),
+            "volume_min": float(info.volume_min),
+            "volume_step": float(info.volume_step),
+            "volume_max": float(info.volume_max),
+            "point": float(info.point),
+            "digits": int(info.digits),
+            "swap_long": float(info.swap_long),
+            "swap_short": float(info.swap_short),
+        }
+
     def download_data(
         self,
         symbol: str,
@@ -151,6 +211,7 @@ class MT5HistoricalDownloader:
             logger.info("Đã đóng kết nối MT5.")
 
 def main():
+    import json
     downloader = MT5HistoricalDownloader()
     if not downloader.connect():
         logger.error("Kết nối thất bại. Dừng chương trình.")
@@ -158,21 +219,34 @@ def main():
 
     try:
         gold_symbol = downloader.find_gold_symbol()
-        # 1. Tải khung 1H (chuẩn)
-        df_1h = downloader.download_data(
-            symbol=gold_symbol,
-            timeframe=mt5.TIMEFRAME_H1,
-            timeframe_name="1h"
-        )
-        downloader.save_data(df_1h, gold_symbol, "1h")
+        tech_symbol = downloader.find_tech_symbol()
+        forex_symbol = downloader.find_forex_symbol("USDJPY")
 
-        # 2. Tải khung 15M (phục vụ chiến lược Intraday / Session Breakout độ phân giải cao)
-        df_15m = downloader.download_data(
-            symbol=gold_symbol,
-            timeframe=mt5.TIMEFRAME_M15,
-            timeframe_name="15m"
-        )
-        downloader.save_data(df_15m, gold_symbol, "15m")
+        specs = {
+            "XAUUSD": downloader.get_symbol_specs(gold_symbol),
+            "USTEC": downloader.get_symbol_specs(tech_symbol),
+            "USDJPY": downloader.get_symbol_specs(forex_symbol),
+        }
+        specs_file = DATA_DIR / "mt5_symbol_specs.json"
+        with open(specs_file, "w", encoding="utf-8") as f:
+            json.dump(specs, f, indent=2)
+        logger.info(f"Đã lưu symbol specs ra: {specs_file}")
+
+        # 1. Tải Gold (1H và 15m)
+        df_gold_1h = downloader.download_data(symbol=gold_symbol, timeframe=mt5.TIMEFRAME_H1, timeframe_name="1h")
+        downloader.save_data(df_gold_1h, "xauusd", "1h")
+
+        df_gold_15m = downloader.download_data(symbol=gold_symbol, timeframe=mt5.TIMEFRAME_M15, timeframe_name="15m")
+        downloader.save_data(df_gold_15m, "xauusd", "15m")
+
+        # 2. Tải Tech Index (1H) - Lưu cả ustec và us100
+        df_tech_1h = downloader.download_data(symbol=tech_symbol, timeframe=mt5.TIMEFRAME_H1, timeframe_name="1h")
+        downloader.save_data(df_tech_1h, "ustec", "1h")
+        downloader.save_data(df_tech_1h, "us100", "1h")
+
+        # 3. Tải Forex USDJPY (1H)
+        df_jpy_1h = downloader.download_data(symbol=forex_symbol, timeframe=mt5.TIMEFRAME_H1, timeframe_name="1h")
+        downloader.save_data(df_jpy_1h, "usdjpy", "1h")
 
     finally:
         downloader.shutdown()

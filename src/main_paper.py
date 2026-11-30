@@ -66,11 +66,11 @@ class PaperTradingOrchestrator:
             symbols=self.crypto_symbols,
         )
         self.crypto_risk_manager = PortfolioRiskManager(
-            max_risk_per_trade=0.0075,      # 0.75% Equity / lệnh
-            daily_max_drawdown=0.04,        # 4.0% Circuit Breaker
-            max_open_positions=3,           # Tối đa 3 vị thế mở
-            max_directional_positions=2,    # Tối đa 2 vị thế cùng chiều
-            max_portfolio_leverage=2.5,     # Đòn bẩy tối đa 2.5x
+            max_risk_per_trade=settings.max_account_risk_per_trade,  # 1.20% Alpha v3.6
+            daily_max_drawdown=settings.daily_max_drawdown,          # 4.0% Circuit Breaker
+            max_open_positions=settings.max_concurrent_trades,       # Tối đa 3 vị thế mở
+            max_directional_positions=2,                             # Tối đa 2 vị thế cùng chiều
+            max_portfolio_leverage=settings.max_portfolio_leverage,  # Đòn bẩy tối đa 3.5x
             atr_multiplier_sl=3.0,
             atr_multiplier_tp=8.0,
         )
@@ -90,13 +90,15 @@ class PaperTradingOrchestrator:
             is_testnet=self.is_crypto_testnet,
             on_bar_close=self.handle_crypto_bar_close,
         )
+        self.crypto_tracking_states: Dict[str, Dict[str, Any]] = {}
 
-        # 2. Khởi tạo Thành phần Vàng (MetaTrader 5)
+        # 2. Khởi tạo Thành phần Vàng / MT5 Gatekept Assets
+        self.mt5_symbols = [s.upper() for s in settings.mt5_symbols]
         self.gold_symbol = settings.gold_symbol
         self.gold_executor = MT5Executor(
             symbol=self.gold_symbol,
             magic_number=settings.gold_magic_number,
-            risk_per_trade=settings.gold_risk_per_trade,
+            risk_per_trade=settings.gold_risk_per_trade,  # 1.20% Alpha v3.6
         )
         self.gold_reconciler = MT5StateReconciler(executor=self.gold_executor)
         self.gold_strategy = GoldStrategy(GoldStrategyConfig(
@@ -112,6 +114,7 @@ class PaperTradingOrchestrator:
             timeframe_name="4h",
             on_bar_close=self.handle_gold_bar_close,
         )
+        self.gold_tracking_states: Dict[int, Dict[str, Any]] = {}
 
     async def initialize(self):
         """Khởi động hệ thống theo quy trình chuẩn Production."""
@@ -229,8 +232,38 @@ class PaperTradingOrchestrator:
                         pnl=pnl,
                         reason=exit_reason,
                     )
+                    self.crypto_tracking_states.pop(symbol, None)
                     await self.crypto_reconciler.reconcile()
                     return
+            else:
+                # Quản trị vị thế Alpha v3.6 nếu tiếp tục giữ (Breakeven, Pyramid, Chandelier)
+                tracking_st = self.crypto_tracking_states.setdefault(symbol, {
+                    "symbol": symbol,
+                    "side": pos_side,
+                    "entry_price": current_pos.get("entry_price", current_close),
+                    "quantity": current_pos.get("units", 0.0),
+                    "initial_sl": current_pos.get("stop_loss_price", current_close * 0.97),
+                    "highest_high": float(kline_info.get("high", current_close)),
+                    "lowest_low": float(kline_info.get("low", current_close)),
+                    "current_sl": current_pos.get("stop_loss_price", 0.0),
+                    "is_breakeven_moved": False,
+                    "is_pyramided": False,
+                })
+                high_p = float(kline_info.get("high", current_close))
+                low_p = float(kline_info.get("low", current_close))
+                is_new_extreme = (current_close > tracking_st.get("highest_high", current_close)) if pos_side == "BUY" else (current_close < tracking_st.get("lowest_low", current_close))
+
+                v36_actions = await self.crypto_executor.manage_position_v36(
+                    symbol=symbol,
+                    current_price=current_close,
+                    high_price=high_p,
+                    low_price=low_p,
+                    atr=atr_val,
+                    is_new_extreme_close=is_new_extreme,
+                    tracking_state=tracking_st,
+                )
+                for act in v36_actions:
+                    await self.alert_bot.notify_v36_action(act["action"], symbol, act)
 
         # Vào lệnh mới Crypto
         if signal_val in (SignalType.BUY.value, SignalType.SELL.value):
@@ -273,6 +306,20 @@ class PaperTradingOrchestrator:
                 client_order_id=client_oid,
             )
             if order_res.get("success"):
+                self.crypto_tracking_states[symbol] = {
+                    "symbol": symbol,
+                    "side": target_side,
+                    "entry_price": current_close,
+                    "quantity": assessment.position_size,
+                    "initial_sl": assessment.stop_loss_price,
+                    "initial_r": abs(current_close - assessment.stop_loss_price),
+                    "highest_high": float(kline_info.get("high", current_close)),
+                    "lowest_low": float(kline_info.get("low", current_close)),
+                    "current_sl": assessment.stop_loss_price,
+                    "client_order_id": client_oid,
+                    "is_breakeven_moved": False,
+                    "is_pyramided": False,
+                }
                 await self.alert_bot.notify_order_opened(
                     symbol=symbol,
                     side=target_side,
@@ -320,6 +367,12 @@ class PaperTradingOrchestrator:
                 if close_res.get("success"):
                     entry_p = current_pos.get("price_open", current_close)
                     pnl = float(current_pos.get("profit", 0.0))
+                    # Nếu có vị thế pyramid kèm theo, đóng nốt vị thế pyramid
+                    tracking_st = self.gold_tracking_states.pop(ticket, {})
+                    pyr_ticket = tracking_st.get("pyramid_ticket")
+                    if pyr_ticket:
+                        await self.gold_executor.close_position(pyr_ticket)
+
                     await self.alert_bot.notify_order_closed(
                         symbol="XAUUSD",
                         side=pos_side,
@@ -329,6 +382,35 @@ class PaperTradingOrchestrator:
                     )
                     await self.gold_reconciler.reconcile()
                     return
+            else:
+                # Quản trị vị thế Alpha v3.6 nếu tiếp tục giữ (Breakeven, Pyramid, Chandelier)
+                tracking_st = self.gold_tracking_states.setdefault(ticket, {
+                    "ticket": ticket,
+                    "symbol": "XAUUSD",
+                    "side": pos_side,
+                    "entry_price": current_pos.get("price_open", current_close),
+                    "initial_sl": current_pos.get("sl", current_close - atr_val * 3.0),
+                    "highest_high": float(candle_dict.get("high", current_close)),
+                    "lowest_low": float(candle_dict.get("low", current_close)),
+                    "current_sl": current_pos.get("sl", 0.0),
+                    "is_breakeven_moved": False,
+                    "is_pyramided": False,
+                })
+                high_p = float(candle_dict.get("high", current_close))
+                low_p = float(candle_dict.get("low", current_close))
+                is_new_extreme = (current_close > tracking_st.get("highest_high", current_close)) if pos_side == "BUY" else (current_close < tracking_st.get("lowest_low", current_close))
+
+                v36_actions = await self.gold_executor.manage_position_v36(
+                    position_dict=current_pos,
+                    current_price=current_close,
+                    high_price=high_p,
+                    low_price=low_p,
+                    atr=atr_val,
+                    is_new_extreme_close=is_new_extreme,
+                    tracking_state=tracking_st,
+                )
+                for act in v36_actions:
+                    await self.alert_bot.notify_v36_action(act["action"], "XAUUSD", act)
 
         # Vào lệnh mới Vàng
         if current_pos is None and sig in ("BUY", "SELL"):
@@ -352,6 +434,21 @@ class PaperTradingOrchestrator:
                 stop_loss_price=stop_loss,
             )
             if order_res.get("success"):
+                t = order_res.get("ticket", 0)
+                if t:
+                    self.gold_tracking_states[t] = {
+                        "ticket": t,
+                        "symbol": "XAUUSD",
+                        "side": sig,
+                        "entry_price": order_res.get("price", current_close),
+                        "initial_sl": stop_loss,
+                        "initial_r": abs(current_close - stop_loss),
+                        "highest_high": float(candle_dict.get("high", current_close)),
+                        "lowest_low": float(candle_dict.get("low", current_close)),
+                        "current_sl": stop_loss,
+                        "is_breakeven_moved": False,
+                        "is_pyramided": False,
+                    }
                 await self.alert_bot.notify_order_opened(
                     symbol="XAUUSD",
                     side=sig,

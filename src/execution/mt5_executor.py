@@ -24,7 +24,7 @@ class MT5Executor:
         self,
         symbol: str = "XAUUSD",
         magic_number: int = 202604,
-        risk_per_trade: float = 0.0075,  # 0.75% Equity
+        risk_per_trade: float = 0.012,  # 1.20% Equity (Alpha v3.6)
     ):
         self.symbol = symbol.upper()
         self.magic = magic_number
@@ -56,9 +56,10 @@ class MT5Executor:
         self._connected = True
         return True
 
-    def get_filling_mode(self) -> int:
-        """Tự động phát hiện filling mode phù hợp của broker cho XAUUSD."""
-        info = mt5.symbol_info(self.symbol)
+    def get_filling_mode(self, symbol: Optional[str] = None) -> int:
+        """Tự động phát hiện filling mode phù hợp của broker cho symbol."""
+        sym = symbol.upper() if symbol else self.symbol
+        info = mt5.symbol_info(sym)
         if info is None:
             return mt5.ORDER_FILLING_IOC
 
@@ -76,31 +77,47 @@ class MT5Executor:
         equity: float,
         entry_price: float,
         stop_loss_price: float,
+        symbol: Optional[str] = None,
     ) -> float:
         """
-        Tính số Lot tối ưu dựa trên ATR Stop Loss và rủi ro 0.75% Equity.
-        Công thức:
-          Risk USD = Equity * 0.0075
-          SL Distance USD = |Entry - SL|
-          Raw Lots = Risk USD / (SL Distance * Contract Size 100)
+        Tính số Lot tối ưu dựa trên ATR Stop Loss và rủi ro 1.20% Equity (Alpha v3.6).
+        Tương thích đa tài sản (Vàng, Chỉ số, Tiền tệ FX) dựa trên tick_size và tick_value:
+          Risk USD = Equity * risk_per_trade
+          SL Distance = |Entry - SL|
+          Risk Per Lot = (SL Distance / tick_size) * tick_value (hoặc sl_dist * contract_size)
+          Raw Lots = Risk USD / Risk Per Lot
         """
-        info = mt5.symbol_info(self.symbol)
-        contract_size = info.trade_contract_size if info else 100.0
-        vol_min = info.volume_min if info else 0.01
-        vol_max = info.volume_max if info else 100.0
-        vol_step = info.volume_step if info else 0.01
+        sym = symbol.upper() if symbol else self.symbol
+        info = mt5.symbol_info(sym)
+        contract_size = getattr(info, "trade_contract_size", 100.0) if info else 100.0
+        vol_min = getattr(info, "volume_min", 0.01) if info else 0.01
+        vol_max = getattr(info, "volume_max", 100.0) if info else 100.0
+        vol_step = getattr(info, "volume_step", 0.01) if info else 0.01
+
+        tick_size = getattr(info, "trade_tick_size", None)
+        if not isinstance(tick_size, (int, float)) or tick_size <= 0:
+            tick_size = getattr(info, "point", 0.01)
+        if not isinstance(tick_size, (int, float)) or tick_size <= 0:
+            tick_size = 0.01
+
+        tick_value = getattr(info, "trade_tick_value", None)
+        if not isinstance(tick_value, (int, float)) or tick_value <= 0:
+            tick_value = None
 
         sl_distance = abs(entry_price - stop_loss_price)
         if sl_distance <= 0 or equity <= 0:
             return vol_min
 
         risk_usd = equity * self.risk_per_trade
-        risk_per_lot = sl_distance * contract_size
+        if tick_size > 0 and tick_value is not None:
+            risk_per_lot = (sl_distance / tick_size) * tick_value
+        else:
+            risk_per_lot = sl_distance * contract_size
+
         if risk_per_lot <= 0:
             return vol_min
 
         raw_lots = risk_usd / risk_per_lot
-        # Làm tròn xuống theo volume_step
         steps = int(raw_lots / vol_step)
         lots = round(steps * vol_step, 2)
         return float(min(max(lots, vol_min), vol_max))
@@ -302,3 +319,235 @@ class MT5Executor:
             closed_results.append(res)
 
         return {"success": True, "closed_positions": closed_results}
+
+    def modify_position_sl(self, ticket: int, new_sl: float, symbol: Optional[str] = None) -> Dict[str, Any]:
+        """Dời Stop Loss của vị thế MT5 (TRADE_ACTION_SLTP)."""
+        self.connect()
+        sym = symbol.upper() if symbol else self.symbol
+        positions = mt5.positions_get(ticket=ticket)
+        if not positions:
+            return {"success": False, "error": f"Position ticket {ticket} not found"}
+
+        pos = positions[0]
+        request = {
+            "action": mt5.TRADE_ACTION_SLTP,
+            "position": ticket,
+            "symbol": sym,
+            "sl": round(new_sl, 2),
+            "tp": pos.tp,
+        }
+        res = mt5.order_send(request)
+        if res and res.retcode == mt5.TRADE_RETCODE_DONE:
+            logger.info(f"✅ [MT5 SL MODIFIED] Đã dời Stop Loss Ticket {ticket} ({sym}) sang ${new_sl:,.2f}.")
+            return {"success": True, "ticket": ticket, "sl": new_sl}
+        else:
+            err_msg = res.comment if res else str(mt5.last_error())
+            logger.error(f"[MT5] Lỗi dời SL Ticket {ticket}: {err_msg}")
+            return {"success": False, "error": err_msg}
+
+    async def open_pyramid_order(
+        self,
+        base_ticket: int,
+        side: str,
+        base_volume: float,
+        current_sl: float,
+        symbol: Optional[str] = None,
+        base_comment: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Mở thêm vị thế nhồi 50% khối lượng (Pyramiding) cho MT5:
+        - Volume = 50% volume lệnh gốc (làm tròn theo step).
+        - Stop Loss đặt cùng mức với SL hiện tại của lệnh gốc.
+        - Comment gắn hậu tố _PYR để đảm bảo Idempotency & Reconciliation.
+        """
+        self.connect()
+        sym = symbol.upper() if symbol else self.symbol
+        info = mt5.symbol_info(sym)
+        vol_min = info.volume_min if info else 0.01
+        vol_max = info.volume_max if info else 100.0
+        vol_step = info.volume_step if info else 0.01
+
+        raw_pyr_vol = base_volume * settings.pyramid_size_mult
+        steps = int(raw_pyr_vol / vol_step)
+        pyr_volume = float(min(max(round(steps * vol_step, 2), vol_min), vol_max))
+
+        pyr_comment = f"{base_comment or f'T{base_ticket}'}_PYR"[:31]
+
+        # Kiểm tra nếu lệnh pyramid này đã mở rồi
+        existing_pos = self.get_open_positions()
+        for p in existing_pos:
+            if p.get("comment") == pyr_comment:
+                logger.info(f"[MT5 PYRAMID] Vị thế nhồi {pyr_comment} đã tồn tại. Bỏ qua mở đúp.")
+                return {"success": True, "ticket": p["ticket"], "message": "Already opened (Idempotent)"}
+
+        tick = mt5.symbol_info_tick(sym)
+        if tick is None:
+            return {"success": False, "error": f"Cannot get tick for {sym}"}
+
+        price = tick.ask if side.upper() == "BUY" else tick.bid
+        order_type = mt5.ORDER_TYPE_BUY if side.upper() == "BUY" else mt5.ORDER_TYPE_SELL
+        filling_mode = self.get_filling_mode(sym)
+
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": sym,
+            "volume": pyr_volume,
+            "type": order_type,
+            "price": price,
+            "sl": round(current_sl, 2),
+            "tp": 0.0,
+            "deviation": 30,
+            "magic": self.magic,
+            "comment": pyr_comment,
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": filling_mode,
+        }
+
+        logger.info(f"🚀 [MT5 PYRAMID] Gửi lệnh nhồi 50% ({pyr_volume} Lots) {sym} {side} tại ${price:,.2f} [Comment: {pyr_comment}]...")
+        res = mt5.order_send(request)
+        if res and res.retcode == mt5.TRADE_RETCODE_DONE:
+            logger.info(f"✅ [MT5 PYRAMID] Khớp lệnh nhồi thành công! Ticket: {res.order}, Lots: {res.volume}, Price: ${res.price:,.2f}")
+            return {
+                "success": True,
+                "ticket": res.order,
+                "volume": res.volume,
+                "price": res.price,
+                "sl": current_sl,
+                "comment": pyr_comment,
+            }
+        else:
+            err_msg = res.comment if res else str(mt5.last_error())
+            logger.error(f"[MT5 PYRAMID] Lỗi gửi lệnh nhồi: {err_msg}")
+            return {"success": False, "error": err_msg}
+
+    async def manage_position_v36(
+        self,
+        position_dict: Dict[str, Any],
+        current_price: float,
+        high_price: float,
+        low_price: float,
+        atr: float,
+        is_new_extreme_close: bool,
+        tracking_state: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        """
+        Quản trị vị thế MT5 theo chuẩn Alpha v3.6:
+        1. Cập nhật Highest High / Lowest Low.
+        2. Dời Breakeven (khi profit >= +1.5R): Move SL về Entry Price (+ spread/points buffer).
+        3. Pyramiding (khi profit >= +1.5R & chưa nhồi & nến đóng phá đỉnh/đáy mới):
+           Mở thêm 50% Lot với comment gắn _PYR.
+        4. Chandelier Trailing Stop (khi profit >= +3.0R):
+           Ratchet SL 1 chiều: Long = Highest High - 2.0 * ATR; Short = Lowest Low + 2.0 * ATR.
+        """
+        if not settings.enable_v36_features:
+            return []
+
+        actions = []
+        ticket = position_dict["ticket"]
+        sym = position_dict.get("symbol", self.symbol)
+        side = position_dict.get("type", "BUY").upper()
+        entry_price = float(position_dict.get("price_open", current_price))
+        current_sl = float(position_dict.get("sl", 0.0))
+
+        initial_sl = float(tracking_state.get("initial_sl", current_sl))
+        initial_r = float(tracking_state.get("initial_r", abs(entry_price - initial_sl)))
+        if initial_r <= 0:
+            initial_r = abs(entry_price - initial_sl) if abs(entry_price - initial_sl) > 0 else (entry_price * 0.01)
+            tracking_state["initial_r"] = initial_r
+
+        # Cập nhật Extreme Prices
+        current_highest = float(tracking_state.get("highest_high", high_price))
+        current_lowest = float(tracking_state.get("lowest_low", low_price))
+        tracking_state["highest_high"] = max(current_highest, high_price)
+        tracking_state["lowest_low"] = min(current_lowest, low_price)
+
+        # Tính R-multiple hiện tại
+        if side == "BUY":
+            current_r = (current_price - entry_price) / initial_r
+        else:
+            current_r = (entry_price - current_price) / initial_r
+
+        # Bước 1: Dời Breakeven (+1.5R)
+        if current_r >= settings.pyramid_r_threshold and not tracking_state.get("is_breakeven_moved", False):
+            info = mt5.symbol_info(sym)
+            point = info.point if info else 0.01
+            spread_buffer = (info.spread * point) if info else (0.25 if "XAU" in sym else 0.0)
+            be_price = entry_price + spread_buffer if side == "BUY" else entry_price - spread_buffer
+
+            better_sl = be_price > current_sl if side == "BUY" else (current_sl == 0.0 or be_price < current_sl)
+            if better_sl:
+                logger.info(f"🛡️ [MT5 BREAKEVEN] Ticket {ticket} ({sym} {side}) đạt {current_r:.2f}R >= 1.5R -> Dời SL về Breakeven ${be_price:,.2f}")
+                mod_res = self.modify_position_sl(ticket, be_price, sym)
+                if mod_res.get("success"):
+                    tracking_state["is_breakeven_moved"] = True
+                    tracking_state["current_sl"] = be_price
+                    actions.append({
+                        "action": "BREAKEVEN",
+                        "symbol": sym,
+                        "ticket": ticket,
+                        "new_sl": be_price,
+                        "r_multiple": current_r,
+                    })
+
+        # Bước 2: Pyramiding (+1.5R & new extreme close & chưa nhồi)
+        if (
+            current_r >= settings.pyramid_r_threshold
+            and not tracking_state.get("is_pyramided", False)
+            and is_new_extreme_close
+        ):
+            base_vol = float(position_dict.get("volume", 0.01))
+            cur_sl_for_pyr = tracking_state.get("current_sl", current_sl)
+            logger.info(f"🚀 [MT5 PYRAMID] Ticket {ticket} ({sym} {side}) đạt {current_r:.2f}R + Phá đỉnh/đáy mới -> Kích hoạt lệnh nhồi 50%")
+            pyr_res = await self.open_pyramid_order(
+                base_ticket=ticket,
+                side=side,
+                base_volume=base_vol,
+                current_sl=cur_sl_for_pyr,
+                symbol=sym,
+                base_comment=position_dict.get("comment"),
+            )
+            if pyr_res.get("success"):
+                tracking_state["is_pyramided"] = True
+                tracking_state["pyramid_ticket"] = pyr_res.get("ticket")
+                actions.append({
+                    "action": "PYRAMID",
+                    "symbol": sym,
+                    "ticket": pyr_res.get("ticket"),
+                    "volume": pyr_res.get("volume"),
+                    "price": pyr_res.get("price"),
+                })
+
+        # Bước 3: Chandelier Trailing Stop (+3.0R)
+        if current_r >= settings.chandelier_r_threshold and atr > 0:
+            if side == "BUY":
+                trail_sl = tracking_state["highest_high"] - settings.chandelier_atr_mult * atr
+                cur_sl_val = tracking_state.get("current_sl", current_sl)
+                if trail_sl > cur_sl_val:
+                    logger.info(f"✨ [MT5 CHANDELIER] Ticket {ticket} ({sym} BUY) đạt {current_r:.2f}R >= 3.0R -> Nâng Trailing SL lên ${trail_sl:,.2f}")
+                    mod_res = self.modify_position_sl(ticket, trail_sl, sym)
+                    if mod_res.get("success"):
+                        tracking_state["current_sl"] = trail_sl
+                        actions.append({
+                            "action": "CHANDELIER",
+                            "symbol": sym,
+                            "ticket": ticket,
+                            "new_sl": trail_sl,
+                            "r_multiple": current_r,
+                        })
+            else:
+                trail_sl = tracking_state["lowest_low"] + settings.chandelier_atr_mult * atr
+                cur_sl_val = tracking_state.get("current_sl", current_sl)
+                if cur_sl_val == 0.0 or trail_sl < cur_sl_val:
+                    logger.info(f"✨ [MT5 CHANDELIER] Ticket {ticket} ({sym} SELL) đạt {current_r:.2f}R >= 3.0R -> Hạ Trailing SL xuống ${trail_sl:,.2f}")
+                    mod_res = self.modify_position_sl(ticket, trail_sl, sym)
+                    if mod_res.get("success"):
+                        tracking_state["current_sl"] = trail_sl
+                        actions.append({
+                            "action": "CHANDELIER",
+                            "symbol": sym,
+                            "ticket": ticket,
+                            "new_sl": trail_sl,
+                            "r_multiple": current_r,
+                        })
+
+        return actions
