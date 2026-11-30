@@ -9,54 +9,58 @@ Hệ sinh thái giao dịch định lượng đa tài sản, chịu lỗi cao (f
 
 ---
 
-## 1. Chiến Lược Lõi: Alpha v3.5 (4H Multi-Asset Portfolio)
+## 1. Chiến Lược Lõi Đa Thị Trường (Dual-Market Core Strategies)
 
+### 1.1. Thị trường Crypto (Binance Futures) — Alpha v3.5
 - **Danh mục 5 cặp thanh khoản cao nhất Binance Futures:** `BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `BNBUSDT`, `XRPUSDT`.
 - **Khung thời gian:** `4H` (tín hiệu chỉ kích hoạt khi nến 4H đóng hoàn toàn `is_closed=True`).
-- **Logic vào lệnh (Option B - Donchian Trend Following):**
+- **Logic vào lệnh (Donchian Trend Following):**
   - **Kênh Donchian (20/10):** Vào lệnh khi giá phá đỉnh 20 nến (Long) hoặc thủng đáy 20 nến (Short). Thoát lệnh khi chạm kênh thoát 10 nến.
   - **Macro Trend Filter:** Chỉ Long khi `Close > Daily EMA 200` (`shift(1)` chống Look-Ahead Bias). Chỉ Short khi `Close < Daily EMA 200`.
   - **Regime Filter:** Chỉ mở lệnh khi `ADX(14) >= 20.0` (thị trường có xu hướng mạnh, tránh sideway cắt lỗ liên tục).
 - **Quản trị rủi ro danh mục (`src/risk/portfolio_risk_manager.py`):**
   - **Risk/Trade:** Cố định `0.75% Equity` tính theo khoảng cách Stop Loss `3.0x ATR`.
   - **Max Open Positions:** Tối đa `3` vị thế mở đồng thời trên toàn danh mục.
-  - **Directional Cap:** Tối đa `2` vị thế cùng một chiều (Long hoặc Short) để triệt tiêu rủi ro tương quan sập chùm.
+  - **Directional Cap:** Tối đa `2` vị thế cùng một chiều (Long hoặc Short).
   - **Max Portfolio Leverage:** Tổng Notional `<= 2.5x Equity`.
   - **Daily Circuit Breaker:** Tự động khóa mở lệnh 24h khi chạm ngưỡng lỗ `4.0%` trong ngày.
 
+### 1.2. Thị trường Vàng CFD (MetaTrader 5) — Gold Option A
+- **Symbol:** `XAUUSD` (Contract Size = 100 oz / Lot).
+- **Khung thời gian:** `4H` (Donchian 20/10 + Macro Daily EMA 200 + ADX 20 + ATR SL 3.0x).
+- **Vốn thực nghiệm:** `$5,000.00` (khớp với tài khoản demo MT5).
+- **Rủi ro mỗi lệnh:** Cố định `0.75% Equity` với bước nhảy lot `0.01` lot.
+- **Bảo vệ rủi ro:** Gắn `request.sl` trực tiếp trên lệnh tại sàn, kèm magic number `202604` và comment định danh chu kỳ nến để chống gửi đúp lệnh (Idempotency).
+
 ---
 
-## 2. Các Module Đã Triển Khai (Phase 2 - Paper Trading 24/7)
+## 2. Các Module Đã Triển Khai (Paper Trading Đa Thị Trường 24/7)
 
 1. **Crypto WebSocket Live Ingestion (`src/data_ingestion/crypto_ws.py`):**
    - Lắng nghe luồng kết hợp (Combined Stream) 4H cho cả 5 đồng coin trên Binance Futures Testnet / Live.
-   - Cơ chế Cold Start: Tự động tải trước 250 nến 1D (tính Daily EMA 200) và 120 nến 4H nạp vào bộ đệm In-Memory.
-   - Tự động kết nối lại (Auto-Reconnect) với Exponential Backoff.
-2. **Hard News Filter (`src/data_ingestion/news_filter.py`):**
+   - Cơ chế Cold Start: Tự động tải trước 250 nến 1D và 120 nến 4H nạp vào bộ đệm.
+2. **MT5 Live Feed & Polling (`src/data_ingestion/mt5_feed.py`):**
+   - Kết nối trực tiếp MetaTrader 5 Terminal.
+   - Cold Start 250 nến 1D + 120 nến 4H Vàng. Polling mỗi 5s phát hiện chính xác thời điểm nến 4H đóng hoàn toàn (không repaint).
+3. **Bộ Lọc Tin Đỏ Chung (`src/data_ingestion/news_filter.py`):**
    - Tự động nạp lịch kinh tế công khai từ ForexFactory JSON.
-   - Khóa mở vị thế mới trước tin đỏ USD 30 phút và sau tin 15 phút.
-3. **Binance Futures Executor (`src/execution/binance_executor.py`):**
-   - Ký xác thực HMAC-SHA256, tự động gán `newClientOrderId` tiền định theo khung 4H (Idempotent 100%).
-   - Tự động gửi lệnh bảo vệ `STOP_MARKET` (`closePosition=True`) ngay khi mở lệnh.
-   - Tích hợp Kill-Switch khẩn cấp quét sạch vị thế thị trường.
-4. **State Reconciler (`src/execution/reconciler.py`):**
-   - Coi Binance Futures là nguồn chân lý duy nhất (Single Source of Truth - SSOT).
-   - Tự động chạy định kỳ 60s và lúc khởi động để phát hiện: **Orphan Position**, **Ghost Position**, **Missing Stop Loss**.
-5. **Alert Bot Đa Kênh (`src/notifications/alert_bot.py` & `discord_notifier.py`):**
+   - Khóa mở vị thế mới trước tin đỏ USD 30 phút và sau tin 15 phút cho cả Crypto & Vàng.
+4. **Execution Agents & Reconcilers:**
+   - **Binance:** `src/execution/binance_executor.py` + `src/execution/reconciler.py` (HMAC SHA-256, `STOP_MARKET`, SSOT Reconcile).
+   - **MT5:** `src/execution/mt5_executor.py` + `src/execution/mt5_reconciler.py` (Magic `202604`, `ORDER_FILLING_IOC`, Auto Lot Sizing 0.75%, Missing SL Auto-Repair).
+5. **Điều Phối Viên Đa Thị Trường (`src/main_paper.py`):**
+   - Chạy song song bất đồng bộ qua `asyncio.gather`. Dễ dàng bật/tắt từng thị trường qua `ENABLE_CRYPTO` và `ENABLE_GOLD`.
+   - Quản lý Kill-Switch khẩn cấp qua Redis: lập tức quét sạch vị thế trên cả Binance và MT5.
+6. **Alert Bot Đa Kênh (`src/notifications/alert_bot.py`):**
    - Báo cáo thời gian thực qua Discord Webhook & Telegram Bot.
-6. **MT5 Direct Connection Bridge:**
-   - Tích hợp trực tiếp thư viện `MetaTrader5` trên Windows, sẵn sàng kết nối tài khoản demo `MetaQuotes-Demo`.
 
 ---
 
-## 3. Cài Đặt & Sử Dụng
+## 3. Cài Đặt & Khởi Chạy
 
 ### 3.1. Cài đặt môi trường
 
-Sử dụng `uv` (khuyên dùng) hoặc `pip`:
-
 ```powershell
-# Tạo môi trường ảo và cài đặt thư viện
 uv venv
 .\.venv\Scripts\activate
 uv pip install -e ".[dev,quant,mt5]"
@@ -64,21 +68,33 @@ uv pip install -e ".[dev,quant,mt5]"
 
 ### 3.2. Cấu hình file `.env`
 
-Sao chép `.env.example` thành `.env` và điền các khóa API:
-- `CRYPTO_API_KEY` & `CRYPTO_API_SECRET`: API Key Binance Futures Testnet (hoặc Live).
-- `DISCORD_WEBHOOK_URL`: Webhook nhận thông báo giao dịch.
-- `GROQ_API_KEY`: Groq API Key cho AI Macro analysis.
-- `MT5_ACCOUNT`, `MT5_PASSWORD`, `MT5_SERVER`, `MT5_PATH`: Thông tin kết nối tài khoản MetaTrader 5.
+Sao chép `.env.example` thành `.env`:
+```ini
+ENABLE_CRYPTO=true
+ENABLE_GOLD=true
 
-### 3.3. Chạy Unit Tests
+# Binance Futures Testnet
+CRYPTO_API_KEY=your_binance_key
+CRYPTO_API_SECRET=your_binance_secret
+CRYPTO_TESTNET=true
 
-Toàn bộ 12 unit tests kiểm tra kế toán, đối soát trạng thái, idempotency và bộ lọc tin:
+# MetaTrader 5 Demo
+MT5_ACCOUNT=116417882
+MT5_PASSWORD=DbOk-0Jk
+MT5_SERVER=MetaQuotes-Demo
+MT5_PATH=C:/Program Files/MetaTrader 5/terminal64.exe
+
+# Discord Webhook
+DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
+```
+
+### 3.3. Chạy Toàn Bộ Unit Tests
 
 ```powershell
 .\.venv\Scripts\pytest.exe -v
 ```
 
-### 3.4. Khởi chạy Paper Trading 24/7
+### 3.4. Khởi chạy Hệ Thống Song Song 24/7
 
 ```powershell
 .\.venv\Scripts\python.exe src/main_paper.py

@@ -2,16 +2,19 @@ import asyncio
 import signal
 import sys
 from datetime import datetime, timezone, time
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List
 
 import pandas as pd
 from src.config.settings import settings
 from src.core.logging import logger
 from src.core.redis import get_redis_client
 from src.data_ingestion.crypto_ws import BinanceFuturesLiveIngestion
+from src.data_ingestion.mt5_feed import MT5LiveFeed
 from src.data_ingestion.news_filter import HardNewsFilter
 from src.execution.binance_executor import BinanceFuturesExecutor
 from src.execution.reconciler import StateReconciler
+from src.execution.mt5_executor import MT5Executor
+from src.execution.mt5_reconciler import MT5StateReconciler
 from src.notifications.alert_bot import AlertBot
 from src.risk.portfolio_risk_manager import PortfolioRiskManager
 from src.strategies.regime_trend_strategy import (
@@ -19,54 +22,59 @@ from src.strategies.regime_trend_strategy import (
     RegimeStrategyParameters,
     SignalType,
 )
+from src.strategies.gold_strategy import (
+    GoldStrategy,
+    GoldStrategyConfig,
+    GoldStrategyType,
+)
 
 class PaperTradingOrchestrator:
     """
-    Hệ thống điều phối chính Paper Trading 24/7 (Alpha v3.5 - 4H Multi-Asset Portfolio).
-    Kết nối đồng bộ:
-      1. WebSocket Kline Ingestion (4H combined stream)
-      2. Cold Start REST Data Warm-up (250 1D + 120 4H)
-      3. Hard News Filter (ForexFactory USD High-Impact Blackout)
-      4. Regime Trend Strategy (Option B: Donchian 20/10 + EMA 200 + ADX 20)
-      5. Portfolio Risk Manager (0.75% Risk, Max 3 Positions, Max 2 Directional, 4% Circuit Breaker)
-      6. Binance Futures Testnet Executor & Auto Stop Loss (STOP_MARKET)
-      7. Background State Reconciler (Every 60s)
-      8. Multi-Channel Alert Bot (Discord & Telegram)
-      9. Emergency Kill-Switch Watcher
+    Hệ thống điều phối chính Paper Trading 24/7 Đa Thị Trường (Crypto & Vàng MT5):
+    - Chạy song song:
+      1. Thị trường Crypto: Binance Futures Testnet (Danh mục 5 coin Alpha v3.5 - 4H)
+      2. Thị trường Vàng: MetaTrader 5 Demo (XAU/USD Donchian Trend - 4H)
+    - Tích hợp chung:
+      + Bộ lọc tin đỏ ForexFactory (Hard News Filter): Khóa mở lệnh USD cho cả Crypto & Vàng.
+      + Hệ thống đối soát trạng thái thực tế (SSOT Reconciler) độc lập cho từng sàn.
+      + Cảnh báo đa kênh thời gian thực (Discord Webhook & Telegram Bot).
+      + Emergency Kill-Switch tự động đóng sạch toàn bộ vị thế trên cả Binance và MT5.
     """
 
     def __init__(self):
-        self.symbols = [s.upper() for s in settings.portfolio_symbols]
-        self.timeframe = settings.portfolio_timeframe
-        self.is_testnet = (settings.trading_mode.lower() == "testnet") or settings.crypto_testnet
+        self.enable_crypto = settings.enable_crypto
+        self.enable_gold = settings.enable_gold
 
-        # Khởi tạo Alert Bot
         self.alert_bot = AlertBot()
+        self.news_filter = HardNewsFilter()
+        self._running = False
+        self._background_tasks: List[asyncio.Task] = []
+        self._redis_client = None
 
-        # Khởi tạo Executor & Reconciler
-        self.executor = BinanceFuturesExecutor(
+        # 1. Khởi tạo Thành phần Crypto (Binance Futures)
+        self.crypto_symbols = [s.upper() for s in settings.portfolio_symbols]
+        self.crypto_timeframe = settings.portfolio_timeframe
+        self.is_crypto_testnet = (settings.trading_mode.lower() == "testnet") or settings.crypto_testnet
+
+        self.crypto_executor = BinanceFuturesExecutor(
             api_key=settings.crypto_api_key,
             api_secret=settings.crypto_api_secret,
-            is_testnet=self.is_testnet,
+            is_testnet=self.is_crypto_testnet,
         )
-        self.reconciler = StateReconciler(
-            executor=self.executor,
-            symbols=self.symbols,
+        self.crypto_reconciler = StateReconciler(
+            executor=self.crypto_executor,
+            symbols=self.crypto_symbols,
         )
-
-        # Khởi tạo Risk Manager theo thông số chuẩn Alpha v3.5
-        self.risk_manager = PortfolioRiskManager(
+        self.crypto_risk_manager = PortfolioRiskManager(
             max_risk_per_trade=0.0075,      # 0.75% Equity / lệnh
             daily_max_drawdown=0.04,        # 4.0% Circuit Breaker
-            max_open_positions=3,           # Tối đa 3 vị thế mở đồng thời
-            max_directional_positions=2,    # Tối đa 2 vị thế cùng 1 chiều
-            max_portfolio_leverage=2.5,     # Đòn bẩy danh mục tối đa 2.5x
-            atr_multiplier_sl=3.0,          # Dừng lỗ ATR 3.0x
+            max_open_positions=3,           # Tối đa 3 vị thế mở
+            max_directional_positions=2,    # Tối đa 2 vị thế cùng chiều
+            max_portfolio_leverage=2.5,     # Đòn bẩy tối đa 2.5x
+            atr_multiplier_sl=3.0,
             atr_multiplier_tp=8.0,
         )
-
-        # Khởi tạo Chiến lược Alpha v3.5 (Option B: Donchian 20/10 + Daily EMA 200 + ADX 20)
-        self.strategy_params = RegimeStrategyParameters(
+        self.crypto_strategy = RegimeTrendStrategy(RegimeStrategyParameters(
             model_type="OPTION_B",
             resample_timeframe="4h",
             use_macro_filter=True,
@@ -75,30 +83,44 @@ class PaperTradingOrchestrator:
             donchian_entry_period=20,
             donchian_exit_period=10,
             atr_multiplier_sl=3.0,
-        )
-        self.strategy = RegimeTrendStrategy(self.strategy_params)
-
-        # Khởi tạo Ingestion & News Filter
-        self.news_filter = HardNewsFilter()
-        self.ingestion = BinanceFuturesLiveIngestion(
-            symbols=self.symbols,
-            timeframe=self.timeframe,
-            is_testnet=self.is_testnet,
-            on_bar_close=self.handle_bar_close,
+        ))
+        self.crypto_ingestion = BinanceFuturesLiveIngestion(
+            symbols=self.crypto_symbols,
+            timeframe=self.crypto_timeframe,
+            is_testnet=self.is_crypto_testnet,
+            on_bar_close=self.handle_crypto_bar_close,
         )
 
-        self._running = False
-        self._background_tasks: list[asyncio.Task] = []
-        self._redis_client = None
+        # 2. Khởi tạo Thành phần Vàng (MetaTrader 5)
+        self.gold_symbol = settings.gold_symbol
+        self.gold_executor = MT5Executor(
+            symbol=self.gold_symbol,
+            magic_number=settings.gold_magic_number,
+            risk_per_trade=settings.gold_risk_per_trade,
+        )
+        self.gold_reconciler = MT5StateReconciler(executor=self.gold_executor)
+        self.gold_strategy = GoldStrategy(GoldStrategyConfig(
+            strategy_type=GoldStrategyType.OPTION_A_4H_DONCHIAN,
+            donchian_entry_period=20,
+            donchian_exit_period=10,
+            adx_threshold=20.0,
+            macro_ema_period=200,
+            sl_multiplier=3.0,
+        ))
+        self.gold_feed = MT5LiveFeed(
+            symbol=self.gold_symbol,
+            timeframe_name="4h",
+            on_bar_close=self.handle_gold_bar_close,
+        )
 
     async def initialize(self):
         """Khởi động hệ thống theo quy trình chuẩn Production."""
         logger.info("==================================================")
-        logger.info("KHỞI TẠO HỆ THỐNG QUANT PAPER TRADING (ALPHA V3.5)")
-        logger.info(f"Mode: {'TESTNET' if self.is_testnet else 'LIVE'} | Symbols: {', '.join(self.symbols)}")
+        logger.info("KHỞI TẠO HỆ THỐNG QUANT MULTI-MARKET PAPER TRADING")
+        logger.info(f"Crypto Enabled: {self.enable_crypto} | Gold MT5 Enabled: {self.enable_gold}")
         logger.info("==================================================")
 
-        # 1. Kết nối Redis (nếu có)
+        # 1. Kết nối Redis In-Memory Bus
         try:
             self._redis_client = await get_redis_client()
             self.news_filter.redis_client = self._redis_client
@@ -106,53 +128,72 @@ class PaperTradingOrchestrator:
         except Exception as e:
             logger.warning(f"Không thể kết nối Redis, chạy chế độ fallback in-memory: {e}")
 
-        # 2. Cold Start: Warm-up dữ liệu nến 1D và 4H
-        await self.ingestion.warm_up_all()
-
-        # 3. Nạp trước lịch tin tức ForexFactory
+        # 2. Nạp trước lịch tin tức ForexFactory
         try:
             await self.news_filter.get_economic_calendar()
-            logger.info("Đã nạp lịch tin tức kinh tế ForexFactory thành công.")
+            logger.info("Đã nạp lịch kinh tế ForexFactory thành công.")
         except Exception as e:
             logger.warning(f"Lỗi nạp tin tức ForexFactory: {e}")
 
-        # 4. Đối soát trạng thái ban đầu (Cold Start Reconciliation)
-        reconcile_result = await self.reconciler.reconcile()
-        if reconcile_result.get("issues"):
-            await self.alert_bot.notify_reconciliation_desync(reconcile_result["issues"])
+        total_combined_equity = 0.0
+        active_symbols = []
 
-        # 5. Lấy số dư tài khoản
-        acc_info = await self.executor.get_account_info()
-        current_equity = acc_info.get("total_wallet_balance", 10000.0)
-        self.risk_manager.reset_daily_metrics_if_new_day(current_equity)
+        # 3. Khởi động nhánh Crypto nếu được kích hoạt
+        if self.enable_crypto:
+            logger.info("Khởi tạo thị trường Crypto (Binance Futures)...")
+            await self.crypto_ingestion.warm_up_all()
+            reconcile_res = await self.crypto_reconciler.reconcile()
+            if reconcile_res.get("issues"):
+                await self.alert_bot.notify_reconciliation_desync(reconcile_res["issues"])
 
-        # 6. Phát thông báo Startup
+            crypto_acc = await self.crypto_executor.get_account_info()
+            crypto_equity = crypto_acc.get("total_wallet_balance", 10000.0)
+            self.crypto_risk_manager.reset_daily_metrics_if_new_day(crypto_equity)
+            total_combined_equity += crypto_equity
+            active_symbols.extend(self.crypto_symbols)
+            logger.info(f"Crypto Equity khả dụng: ${crypto_equity:,.2f}")
+
+        # 4. Khởi động nhánh Vàng MT5 nếu được kích hoạt
+        if self.enable_gold:
+            logger.info("Khởi tạo thị trường Vàng (MetaTrader 5 Demo)...")
+            if self.gold_feed.connect():
+                await self.gold_feed.warm_up()
+                gold_rec = await self.gold_reconciler.reconcile()
+                if gold_rec.issues:
+                    await self.alert_bot.notify_reconciliation_desync(gold_rec.issues)
+
+                gold_acc = self.gold_executor.get_account_info()
+                gold_equity = gold_acc["equity"]
+                total_combined_equity += gold_equity
+                active_symbols.append(self.gold_symbol)
+                logger.info(f"MT5 Gold Equity khả dụng: ${gold_equity:,.2f}")
+            else:
+                logger.error("Không thể kết nối MT5 Terminal. Tạm thời vô hiệu hóa nhánh Vàng.")
+                self.enable_gold = False
+
+        # 5. Phát thông báo Startup tổng hợp
+        mode_str = f"Crypto ({'Testnet' if self.is_crypto_testnet else 'Live'}) + Gold (MT5 Demo)"
         await self.alert_bot.notify_startup(
-            mode="Testnet" if self.is_testnet else "Live",
-            symbols=self.symbols,
-            equity=current_equity,
+            mode=mode_str,
+            symbols=active_symbols,
+            equity=total_combined_equity,
         )
 
-    async def handle_bar_close(self, symbol: str, kline_info: Dict[str, Any], df_candle: pd.DataFrame):
-        """
-        Callback xử lý tín hiệu khi nến 4H chính thức đóng (k.x == True).
-        """
+    async def handle_crypto_bar_close(self, symbol: str, kline_info: Dict[str, Any], df_candle: pd.DataFrame):
+        """Xử lý tín hiệu khi nến 4H của đồng Crypto đóng hoàn toàn."""
         bar_close_time = datetime.fromtimestamp(kline_info["close_time"] / 1000.0, tz=timezone.utc)
         current_close = kline_info["close"]
         logger.info(f"[{symbol}] Nến 4H đóng tại ${current_close:,.4f} lúc {bar_close_time.strftime('%Y-%m-%d %H:%M:%S UTC')}")
 
-        # 1. Kiểm tra Circuit Breaker nội bộ
-        acc_info = await self.executor.get_account_info()
+        acc_info = await self.crypto_executor.get_account_info()
         current_equity = acc_info.get("total_wallet_balance", 10000.0)
-        self.risk_manager.reset_daily_metrics_if_new_day(current_equity, bar_close_time)
+        self.crypto_risk_manager.reset_daily_metrics_if_new_day(current_equity, bar_close_time)
 
-        # 2. Sinh tín hiệu kỹ thuật từ RegimeTrendStrategy
-        df_combined = self.ingestion.get_combined_dataframe(symbol)
+        df_combined = self.crypto_ingestion.get_combined_dataframe(symbol)
         if df_combined.empty or len(df_combined) < 25:
-            logger.warning(f"[{symbol}] Dữ liệu nến không đủ để tính chỉ báo (len={len(df_combined)})")
             return
 
-        signals_df = self.strategy.generate_signals(df_combined)
+        signals_df = self.crypto_strategy.generate_signals(df_combined)
         latest_bar = signals_df.iloc[-1]
 
         signal_val = latest_bar.get("signal", SignalType.HOLD.value)
@@ -160,30 +201,27 @@ class PaperTradingOrchestrator:
         exit_short = bool(latest_bar.get("exit_short", False))
         atr_val = float(latest_bar.get("atr", 0.0))
 
-        # 3. Lấy vị thế hiện tại của symbol này từ Reconciler (SSOT)
-        current_pos = self.reconciler.local_positions.get(symbol)
+        current_pos = self.crypto_reconciler.local_positions.get(symbol)
 
-        # 4. Xử lý THOÁT LỆNH (Exit Signal) trước
+        # Thoát lệnh Crypto
         if current_pos:
             pos_side = current_pos["side"].upper()
             should_exit = False
             exit_reason = ""
-
             if pos_side == "BUY" and exit_long:
                 should_exit = True
-                exit_reason = "Tín hiệu Exit Long Donchian 10 chu kỳ"
+                exit_reason = "Tín hiệu Exit Long Donchian 10"
             elif pos_side == "SELL" and exit_short:
                 should_exit = True
-                exit_reason = "Tín hiệu Exit Short Donchian 10 chu kỳ"
+                exit_reason = "Tín hiệu Exit Short Donchian 10"
 
             if should_exit:
-                logger.info(f"[{symbol}] Kích hoạt đóng vị thế {pos_side}: {exit_reason}")
-                close_res = await self.executor.close_position_market(symbol)
+                close_res = await self.crypto_executor.close_position_market(symbol)
                 if close_res.get("success"):
                     entry_p = current_pos.get("entry_price", current_close)
                     units = current_pos.get("units", 0.0)
                     pnl = (current_close - entry_p) * units if pos_side == "BUY" else (entry_p - current_close) * units
-                    self.risk_manager.record_closed_trade_pnl(pnl, current_equity)
+                    self.crypto_risk_manager.record_closed_trade_pnl(pnl, current_equity)
                     await self.alert_bot.notify_order_closed(
                         symbol=symbol,
                         side=pos_side,
@@ -191,22 +229,17 @@ class PaperTradingOrchestrator:
                         pnl=pnl,
                         reason=exit_reason,
                     )
-                    # Cập nhật đối soát lại sau khi đóng
-                    await self.reconciler.reconcile()
+                    await self.crypto_reconciler.reconcile()
                     return
 
-        # 5. Xử lý VÀO LỆNH MỚI (Entry Signal)
+        # Vào lệnh mới Crypto
         if signal_val in (SignalType.BUY.value, SignalType.SELL.value):
             target_side = "BUY" if signal_val == SignalType.BUY.value else "SELL"
 
-            # 5.1. Hard News Filter Check
-            now_utc = datetime.now(timezone.utc)
-            is_blackout, active_event = self.news_filter.is_news_blackout(now_utc)
+            # Kiểm tra Hard News Filter (Chặn lệnh trước tin đỏ USD)
+            is_blackout, active_event = self.news_filter.is_news_blackout(datetime.now(timezone.utc))
             if is_blackout and active_event:
-                logger.warning(
-                    f"[{symbol}] Tín hiệu {target_side} bị chặn bởi HARD NEWS FILTER: "
-                    f"{active_event.title} ({active_event.date_str})"
-                )
+                logger.warning(f"[{symbol}] Tín hiệu {target_side} bị chặn bởi HARD NEWS FILTER ({active_event.title})")
                 await self.alert_bot.discord.notify_news_blackout(
                     event_title=active_event.title,
                     country=active_event.country,
@@ -215,40 +248,30 @@ class PaperTradingOrchestrator:
                 )
                 return
 
-            # 5.2. Portfolio Risk Assessment Check
-            assessment = self.risk_manager.evaluate_order(
+            assessment = self.crypto_risk_manager.evaluate_order(
                 symbol=symbol,
                 side=target_side,
                 current_price=current_close,
                 atr=atr_val,
                 account_equity=current_equity,
-                open_positions=self.reconciler.local_positions,
+                open_positions=self.crypto_reconciler.local_positions,
             )
-
             if not assessment.allowed:
                 logger.info(f"[{symbol}] Tín hiệu {target_side} bị Risk Manager từ chối: {assessment.reason}")
                 return
 
-            # 5.3. Thực thi lệnh qua BinanceFuturesExecutor
-            client_oid = self.executor.generate_client_order_id(
+            client_oid = self.crypto_executor.generate_client_order_id(
                 symbol=symbol,
                 side=target_side,
                 timestamp=kline_info["close_time"] // 1000,
             )
-
-            logger.info(
-                f"[{symbol}] THỎA ĐIỀU KIỆN MỞ VỊ THẾ: {target_side} Qty={assessment.position_size} "
-                f"SL=${assessment.stop_loss_price:,.4f} | ClientOID={client_oid}"
-            )
-
-            order_res = await self.executor.place_market_order_with_sl(
+            order_res = await self.crypto_executor.place_market_order_with_sl(
                 symbol=symbol,
                 side=target_side,
                 quantity=assessment.position_size,
                 stop_loss_price=assessment.stop_loss_price,
                 client_order_id=client_oid,
             )
-
             if order_res.get("success"):
                 await self.alert_bot.notify_order_opened(
                     symbol=symbol,
@@ -258,26 +281,108 @@ class PaperTradingOrchestrator:
                     stop_loss=assessment.stop_loss_price,
                     client_order_id=client_oid,
                 )
-                # Chạy lại đối soát để đồng bộ vị thế mới
-                await self.reconciler.reconcile()
-            else:
-                logger.error(f"[{symbol}] Gửi lệnh thất bại: {order_res.get('error')}")
+                await self.crypto_reconciler.reconcile()
+
+    async def handle_gold_bar_close(self, candle_dict: Dict[str, Any], df_candle: pd.DataFrame):
+        """Xử lý tín hiệu khi nến 4H của Vàng (XAU/USD) đóng hoàn toàn."""
+        closed_ts = candle_dict["timestamp"]
+        current_close = candle_dict["close"]
+        logger.info(f"[GOLD XAUUSD] Nến 4H đóng tại ${current_close:,.2f} lúc {closed_ts.strftime('%Y-%m-%d %H:%M:%S UTC')}")
+
+        eval_df, signals_df = self.gold_strategy.generate_signals(df_candle)
+        if signals_df.empty or len(signals_df) < 25:
+            return
+
+        latest_bar = signals_df.iloc[-1]
+        sig = latest_bar.get("signal", "HOLD")
+        exit_long = bool(latest_bar.get("exit_long", False))
+        exit_short = bool(latest_bar.get("exit_short", False))
+        atr_val = float(latest_bar.get("atr", 0.0))
+
+        open_gold_positions = self.gold_executor.get_open_positions()
+        current_pos = open_gold_positions[0] if open_gold_positions else None
+
+        # Thoát lệnh Vàng nếu có tín hiệu đóng
+        if current_pos:
+            pos_side = current_pos["type"]
+            ticket = current_pos["ticket"]
+            should_exit = False
+            exit_reason = ""
+            if pos_side == "BUY" and exit_long:
+                should_exit = True
+                exit_reason = "Tín hiệu Exit Long Donchian 10 chu kỳ"
+            elif pos_side == "SELL" and exit_short:
+                should_exit = True
+                exit_reason = "Tín hiệu Exit Short Donchian 10 chu kỳ"
+
+            if should_exit:
+                close_res = await self.gold_executor.close_position(ticket)
+                if close_res.get("success"):
+                    entry_p = current_pos.get("price_open", current_close)
+                    pnl = float(current_pos.get("profit", 0.0))
+                    await self.alert_bot.notify_order_closed(
+                        symbol="XAUUSD",
+                        side=pos_side,
+                        exit_price=current_close,
+                        pnl=pnl,
+                        reason=exit_reason,
+                    )
+                    await self.gold_reconciler.reconcile()
+                    return
+
+        # Vào lệnh mới Vàng
+        if current_pos is None and sig in ("BUY", "SELL"):
+            # Kiểm tra Hard News Filter (Chặn lệnh trước tin đỏ USD)
+            is_blackout, active_event = self.news_filter.is_news_blackout(datetime.now(timezone.utc))
+            if is_blackout and active_event:
+                logger.warning(f"[GOLD XAUUSD] Tín hiệu {sig} bị chặn bởi HARD NEWS FILTER ({active_event.title})")
+                await self.alert_bot.discord.notify_news_blackout(
+                    event_title=active_event.title,
+                    country=active_event.country,
+                    event_time=active_event.date_str,
+                    window_str=f"-{settings.news_buffer_before_min}m đến +{settings.news_buffer_after_min}m",
+                )
+                return
+
+            sl_dist = atr_val * 3.0 if atr_val > 0 else (current_close * 0.01)
+            stop_loss = current_close - sl_dist if sig == "BUY" else current_close + sl_dist
+
+            order_res = await self.gold_executor.open_market_order_with_sl(
+                side=sig,
+                stop_loss_price=stop_loss,
+            )
+            if order_res.get("success"):
+                await self.alert_bot.notify_order_opened(
+                    symbol="XAUUSD",
+                    side=sig,
+                    price=order_res.get("price", current_close),
+                    quantity=order_res.get("volume", 0.01),
+                    stop_loss=stop_loss,
+                    client_order_id=order_res.get("comment", ""),
+                )
+                await self.gold_reconciler.reconcile()
 
     async def _periodic_reconciliation_loop(self):
-        """Vòng lặp đối soát trạng thái định kỳ 60 giây."""
+        """Đối soát trạng thái cho cả Binance và MT5 định kỳ 60 giây."""
         while self._running:
             try:
                 await asyncio.sleep(settings.state_reconciliation_interval_sec)
-                res = await self.reconciler.reconcile()
-                if res.get("issues"):
-                    await self.alert_bot.notify_reconciliation_desync(res["issues"])
+                if self.enable_crypto:
+                    crypto_res = await self.crypto_reconciler.reconcile()
+                    if crypto_res.get("issues"):
+                        await self.alert_bot.notify_reconciliation_desync(crypto_res["issues"])
+
+                if self.enable_gold:
+                    gold_res = await self.gold_reconciler.reconcile()
+                    if gold_res.issues:
+                        await self.alert_bot.notify_reconciliation_desync(gold_res.issues)
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.error(f"Lỗi trong vòng lặp đối soát định kỳ: {e}")
 
     async def _periodic_news_refresh_loop(self):
-        """Cập nhật lịch tin tức ForexFactory mỗi 4 tiếng."""
+        """Cập nhật lịch tin tức kinh tế mỗi 4 tiếng."""
         while self._running:
             try:
                 await asyncio.sleep(settings.news_cache_ttl_sec)
@@ -286,50 +391,62 @@ class PaperTradingOrchestrator:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.error(f"Lỗi cập nhật lịch kinh tế định kỳ: {e}")
+                logger.error(f"Lỗi cập nhật lịch kinh tế: {e}")
 
     async def _kill_switch_watcher_loop(self):
-        """Lắng nghe tín hiệu Kill-Switch khẩn cấp qua Redis."""
+        """Lắng nghe tín hiệu ngắt mạch khẩn cấp toàn hệ thống."""
         while self._running:
             try:
                 await asyncio.sleep(5.0)
                 if self._redis_client:
                     val = await self._redis_client.get("system:kill_switch")
                     if val and val.decode("utf-8").lower() in ("true", "1", "yes"):
-                        logger.critical("NHẬN TÍN HIỆU KILL-SWITCH TỪ REDIS! TIẾN HÀNH DỪNG HỆ THỐNG...")
-                        await self.executor.emergency_kill_switch_close_all()
-                        await self.alert_bot.notify_kill_switch("Kích hoạt qua Redis Key `system:kill_switch`")
-                        # Reset cờ
+                        logger.critical("NHẬN TÍN HIỆU KILL-SWITCH! ĐÓNG SẠCH TOÀN BỘ VỊ THẾ TRÊN CẢ CRYPTO VÀ MT5...")
+                        if self.enable_crypto:
+                            await self.crypto_executor.emergency_kill_switch_close_all()
+                        if self.enable_gold:
+                            await self.gold_executor.emergency_close_all_gold()
+
+                        await self.alert_bot.notify_kill_switch("Kích hoạt khẩn cấp qua Redis system:kill_switch")
                         await self._redis_client.set("system:kill_switch", "false")
                         self.stop()
                         break
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.error(f"Lỗi watcher Kill-Switch: {e}")
+                logger.error(f"Lỗi Kill-Switch watcher: {e}")
 
     async def _daily_summary_loop(self):
-        """Báo cáo tổng kết hiệu suất hàng ngày lúc 00:05 UTC."""
+        """Báo cáo tổng kết hiệu suất 24h lúc 00:05 UTC."""
         while self._running:
             try:
                 now = datetime.now(timezone.utc)
-                # Chờ đến 00:05 UTC hôm sau
                 target = datetime.combine(now.date(), time(0, 5, 0), tzinfo=timezone.utc)
                 if now >= target:
                     target = target.replace(day=now.day + 1)
                 wait_sec = (target - now).total_seconds()
                 await asyncio.sleep(wait_sec)
 
-                acc_info = await self.executor.get_account_info()
-                current_equity = acc_info.get("total_wallet_balance", 0.0)
-                daily_pnl = self.risk_manager._daily_realized_pnl
-                positions_count = len(self.reconciler.local_positions)
+                total_equity = 0.0
+                total_pos_count = 0
+
+                if self.enable_crypto:
+                    c_acc = await self.crypto_executor.get_account_info()
+                    total_equity += c_acc.get("total_wallet_balance", 0.0)
+                    total_pos_count += len(self.crypto_reconciler.local_positions)
+
+                if self.enable_gold:
+                    g_acc = self.gold_executor.get_account_info()
+                    total_equity += g_acc["equity"]
+                    total_pos_count += len(self.gold_executor.get_open_positions())
+
+                daily_pnl = self.crypto_risk_manager._daily_realized_pnl
 
                 await self.alert_bot.notify_daily_summary(
                     date_str=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-                    equity=current_equity,
+                    equity=total_equity,
                     daily_pnl=daily_pnl,
-                    open_positions_count=positions_count,
+                    open_positions_count=total_pos_count,
                 )
             except asyncio.CancelledError:
                 break
@@ -337,11 +454,10 @@ class PaperTradingOrchestrator:
                 logger.error(f"Lỗi gửi báo cáo Daily Summary: {e}")
 
     async def start(self):
-        """Khởi động toàn bộ các luồng background và WebSocket stream."""
+        """Khởi động toàn bộ luồng đa thị trường."""
         self._running = True
         await self.initialize()
 
-        # Khởi chạy các task background
         self._background_tasks = [
             asyncio.create_task(self._periodic_reconciliation_loop()),
             asyncio.create_task(self._periodic_news_refresh_loop()),
@@ -349,38 +465,48 @@ class PaperTradingOrchestrator:
             asyncio.create_task(self._daily_summary_loop()),
         ]
 
-        logger.info("Tất cả tác vụ ngầm đã kích hoạt. Bắt đầu lắng nghe Binance WebSocket...")
+        logger.info("Tất cả tác vụ ngầm đã khởi động. Bắt đầu lắng nghe dữ liệu thị trường...")
+        tasks = []
+        if self.enable_crypto:
+            tasks.append(self.crypto_ingestion.start())
+        if self.enable_gold:
+            tasks.append(self.gold_feed.start())
+
         try:
-            await self.ingestion.start()
+            await asyncio.gather(*tasks)
         except asyncio.CancelledError:
-            logger.info("Luồng WebSocket đã nhận lệnh dừng.")
+            logger.info("Hệ thống nhận tín hiệu dừng.")
 
     def stop(self):
         """Dừng hệ thống nhẹ nhàng."""
         self._running = False
-        self.ingestion._running = False
+        if self.enable_crypto:
+            self.crypto_ingestion._running = False
+        if self.enable_gold:
+            self.gold_feed.stop()
         for t in self._background_tasks:
             t.cancel()
         logger.info("Đã phát tín hiệu dừng tới toàn bộ hệ thống Paper Trading.")
 
 async def main():
     orchestrator = PaperTradingOrchestrator()
-
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, lambda: orchestrator.stop())
         except (NotImplementedError, RuntimeError):
-            # Trên Windows có thể add_signal_handler không khả dụng cho SIGINT
             pass
 
     try:
         await orchestrator.start()
     except KeyboardInterrupt:
-        logger.info("Nhận tín hiệu dừng từ bàn phím (Ctrl+C). Đang tắt hệ thống...")
+        logger.info("Nhận tín hiệu dừng từ bàn phím (Ctrl+C). Đang tắt...")
         orchestrator.stop()
     finally:
-        await orchestrator.executor.close()
+        if orchestrator.enable_crypto:
+            await orchestrator.crypto_executor.close()
+        if orchestrator.enable_gold:
+            orchestrator.gold_feed.stop()
         logger.info("Hệ thống Paper Trading đã tắt an toàn.")
 
 if __name__ == "__main__":

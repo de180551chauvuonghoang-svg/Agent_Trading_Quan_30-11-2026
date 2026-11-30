@@ -67,11 +67,18 @@ class Settings(BaseSettings):
     mt5_bridge_order_rest_url: str = Field(default="http://127.0.0.1:8000", description="FastAPI REST endpoint gửi lệnh")
     mt5_bridge_auth_token: str = Field(default="")
 
-    # MT5 Direct Connection Credentials
+    # Dual-Market Configuration
+    enable_crypto: bool = Field(default=True, description="Kích hoạt thị trường Crypto (Binance)")
+    enable_gold: bool = Field(default=True, description="Kích hoạt thị trường Vàng XAUUSD (MT5)")
+
+    # MT5 Direct Connection Credentials & Parameters
     mt5_account: Optional[int] = Field(default=None, description="MT5 Account Number / Login")
     mt5_password: Optional[str] = Field(default=None, description="MT5 Account Password")
     mt5_server: Optional[str] = Field(default="MetaQuotes-Demo", description="MT5 Server Name")
     mt5_path: Optional[str] = Field(default="C:/Program Files/MetaTrader 5/terminal64.exe", description="Đường dẫn file terminal64.exe")
+    gold_symbol: str = Field(default="XAUUSD", description="Symbol Vàng trên MT5")
+    gold_magic_number: int = Field(default=202604, description="Magic number nhận diện lệnh của bot")
+    gold_risk_per_trade: float = Field(default=0.0075, description="0.75% rủi ro tài khoản cho mỗi lệnh Vàng")
 
     # Macro LLM (Soft Filter)
     gemini_api_key: Optional[str] = Field(default="", description="Google AI Studio API Key")
