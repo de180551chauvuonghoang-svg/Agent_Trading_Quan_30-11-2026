@@ -55,6 +55,8 @@ class Settings(BaseSettings):
 
     # Macro LLM (Soft Filter)
     gemini_api_key: Optional[str] = Field(default="", description="Google AI Studio API Key")
+    groq_api_key: Optional[str] = Field(default="", description="Groq LPU API Key (Llama 3 / DeepSeek)")
+    llm_provider: str = Field(default="groq", description="Provider ưu tiên: groq hoặc gemini")
 
     # Ops Notifications (Discord Webhook & Telegram)
     discord_webhook_url: Optional[str] = Field(default=None, description="Discord Channel Webhook URL")
