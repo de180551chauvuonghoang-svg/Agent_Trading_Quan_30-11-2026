@@ -1,10 +1,10 @@
 @echo off
-TITLE Quant Trading Desk Control Center (Alpha v3.7)
+TITLE Quant Trading Desk Control Center (Alpha v3.8)
 COLOR 0B
 
 echo =====================================================================
-echo           QUANT TRADING DESK CONTROL CENTER (ALPHA v3.7)
-echo      Dual-Market: Binance Futures 9-Coin + MT5 XAUUSD Portfolio
+echo           QUANT TRADING DESK CONTROL CENTER (ALPHA v3.8)
+echo      Dual-Market: Binance Futures 7-Coin + MT5 XAUUSD 50/50
 echo =====================================================================
 echo.
 
@@ -27,7 +27,7 @@ if not exist "web\dist\index.html" (
 echo.
 echo [1/3] Khoi tao co so du lieu SQLite WAL Mode: data\trading_bot.db
 echo [2/3] Khoi dong FastAPI Backend va WebSocket Stream tai Port 8000
-echo [3/3] Khoi dong Paper Trading 24/7: Alpha v3.7 Dual-Market
+echo [3/3] Khoi dong Paper Trading 24/7: Alpha v3.8 Dual-Market (50/50 Balance)
 echo.
 echo =====================================================================
 echo   Giao dien Dashboard Trading Desk: http://localhost:8000

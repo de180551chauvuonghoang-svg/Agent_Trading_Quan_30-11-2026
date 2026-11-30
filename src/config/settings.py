@@ -40,13 +40,13 @@ class Settings(BaseSettings):
     binance_ws_live_url: str = Field(default="wss://fstream.binance.com")
     binance_ws_testnet_url: str = Field(default="wss://stream.binancefuture.com")
 
-    # Alpha v3.5, v3.6 & v3.7 Portfolio Configuration
+    # Alpha v3.8 Portfolio Configuration (7 Tinh Gọn: Bỏ XRP, DOGE)
     portfolio_symbols: list[str] = Field(
         default=[
-            "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
-            "LINKUSDT", "DOGEUSDT", "ADAUSDT", "LTCUSDT"
+            "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT",
+            "ADAUSDT", "LINKUSDT", "LTCUSDT"
         ],
-        description="9 cặp tài sản trong danh mục chính thức sau sàng lọc Gatekeeping v3.7"
+        description="7 cặp tài sản Crypto chất lượng cao trong danh mục Alpha v3.8"
     )
     portfolio_timeframe: str = Field(default="4h", description="Khung thời gian giao dịch chính")
 
@@ -59,11 +59,11 @@ class Settings(BaseSettings):
     news_buffer_after_min: int = Field(default=15, description="Mở khóa sau tin đỏ (phút)")
     news_cache_ttl_sec: int = Field(default=3600 * 4, description="TTL cache lịch tin tức trong Redis (giây)")
 
-    # Risk Management & Circuit Breaker (Alpha v3.7 specs)
-    max_account_risk_per_trade: float = Field(default=0.012, description="1.20% rủi ro tài khoản / lệnh")
+    # Risk Management & Circuit Breaker (Alpha v3.8 specs)
+    max_account_risk_per_trade: float = Field(default=0.009, description="0.90% rủi ro tài khoản / lệnh Crypto")
     daily_max_drawdown: float = Field(default=0.04, description="Ngắt mạch khẩn cấp khi lỗ 4% trong ngày")
     max_concurrent_trades: int = Field(default=4, description="Tối đa 4 vị thế mở đồng thời")
-    max_directional_positions: int = Field(default=3, description="Tối đa 3 vị thế cùng chiều")
+    max_directional_positions: int = Field(default=2, description="Tối đa 2 vị thế cùng chiều (Siết chặt v3.8)")
     max_portfolio_leverage: float = Field(default=3.5, description="Đòn bẩy tối đa danh mục 3.5x")
     state_reconciliation_interval_sec: int = Field(default=30)
 

@@ -438,7 +438,7 @@ export default function App() {
             <div className="flex items-center gap-2">
               <span className="font-bold text-base tracking-wide text-white">QUANT CONTROL CENTER</span>
               <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 font-mono">
-                ALPHA v3.7
+                ALPHA v3.8
               </span>
             </div>
             <p className="text-xs text-slate-400">Dual-Market Trading Desk: Binance Futures & MT5 XAUUSD</p>

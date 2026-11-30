@@ -1,7 +1,7 @@
-# Quant Trading Desk Control Center (Alpha v3.7) Startup Script for PowerShell
+# Quant Trading Desk Control Center (Alpha v3.8) Startup Script for PowerShell
 Write-Host "=====================================================================" -ForegroundColor Cyan
-Write-Host "          QUANT TRADING DESK CONTROL CENTER (ALPHA v3.7)" -ForegroundColor Cyan
-Write-Host "     Dual-Market: Binance Futures 9-Coin + MT5 XAUUSD Portfolio" -ForegroundColor Cyan
+Write-Host "          QUANT TRADING DESK CONTROL CENTER (ALPHA v3.8)" -ForegroundColor Cyan
+Write-Host "     Dual-Market: Binance Futures 7-Coin + MT5 XAUUSD 50/50" -ForegroundColor Cyan
 Write-Host "=====================================================================" -ForegroundColor Cyan
 Write-Host ""
 

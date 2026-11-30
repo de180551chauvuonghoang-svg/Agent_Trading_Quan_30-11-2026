@@ -3,6 +3,8 @@
 Hệ sinh thái giao dịch định lượng đa tài sản, chịu lỗi cao (fault-tolerant) với kiến trúc phân tán kết hợp giữa Binance Futures Testnet/Live và MetaTrader 5 (MT5).
 
 > 📘 **Tài liệu chiến lược & kết quả kiểm nghiệm:**
+> - [Báo cáo Kiểm toán Ổn định hóa Alpha v3.8 (Tối ưu rủi ro & Tái cân bằng 50/50: 2022–2026)](docs/backtest_results_v38_stabilization.md)
+> - [Biểu đồ Trực quan HTML Kiểm toán Alpha v3.8](reports/v38_stabilization_report.html)
 > - [Báo cáo Kiểm toán Mở rộng Alpha v3.7 (Nhồi lệnh Vàng đa tầng & Rổ 9 Coin 2022–2026)](docs/backtest_results_v37_expansion.md)
 > - [Biểu đồ Trực quan HTML Kiểm toán Alpha v3.7](reports/v37_expansion_report.html)
 > - [Kế hoạch kiến trúc hệ thống](docs/quant_trading_agent_plan.md)
@@ -67,6 +69,19 @@ Hệ sinh thái giao dịch định lượng đa tài sản, chịu lỗi cao (f
   - Tự động phân loại lệnh thua vào 5 nhóm nguyên nhân: `FALSE_BREAKOUT_WHIPSAW`, `PROFIT_GIVEBACK_PRE_BE`, `PYRAMID_PULLBACK_STOP`, `TREND_EXHAUSTION_CHOP`, `FEE_SWAP_DRAG`.
   - Đưa ra đề xuất định lượng (Actionable Quantitative Recommendations) để tinh chỉnh thông số hệ thống.
   - Hỗ trợ lưu trữ bài học kinh nghiệm (Lesson Notes) có xác thực PIN và xuất toàn bộ lịch sử ra file CSV chuẩn.
+
+### 1.8. Bản Nâng Cấp Ổn Định Hóa Alpha v3.8 (Risk-Balanced & 50/50 Capital Rebalanced)
+- **Mục tiêu:** Kéo giảm Max Drawdown toàn kỳ từ `24.01%` (v3.7) xuống vùng an toàn dưới `17%` và củng cố độ ổn định trên tập mù Out-of-Sample (2025–2026).
+- **3 Cải tiến Quản trị Danh mục cốt lõi:**
+  1. **Tinh gọn rổ Crypto (7 mã):** Loại bỏ `XRPUSDT` (PF 0.93) và `DOGEUSDT` (PF 0.96) bị bẫy whipsaw kéo tụt hiệu suất. Giữ 7 coin chất lượng cao: `BTC`, `ETH`, `SOL`, `BNB`, `ADA`, `LINK`, `LTC`.
+  2. **Siết chặt Portfolio Heat Crypto:** Hạ rủi ro mỗi lệnh từ `1.20%` xuống **`0.90%` (`0.009`)**, siết `MAX_DIRECTIONAL_POSITIONS` từ `3` xuống **`2`** để tránh sụt chùm khi các coin biến động cùng pha.
+  3. **Tái cân bằng vốn 50/50 ($7,500 Crypto + $7,500 Vàng):** Khai thác hệ số tương quan gần 0 giữa Vàng MT5 và Crypto Futures để tạo hiệu ứng bù trừ biến động tự nhiên.
+- **Kết quả Kiểm toán Định lượng Đối đầu ($15,000 Vốn, 2022–2026):**
+  - **Max Drawdown toàn kỳ:** Giảm ngoạn mục từ `24.01%` xuống chỉ còn **`8.69%`** (giảm **-63.8%** độ sâu sụt giảm), vượt xa chỉ tiêu đề ra (< 17%).
+  - **Hiệu suất trên tập mù OOS (2025–2026):** Lợi nhuận OOS tăng gấp **3.3 lần** từ `+$455.14` lên **`+$1,532.81`** (+6.67%), Max DD OOS giữ chặt ở mức `8.69%` (so với `23.82%` của v3.7), Sharpe OOS tăng từ `0.14` lên `0.68`.
+  - **Sharpe & Calmar:** Tỷ lệ Sharpe tăng từ `0.82` lên **`1.21`**, Calmar tăng từ `0.66` lên **`1.21`**, Profit Factor đạt **`1.29`**.
+  - **Stress Test 1.5x ma sát:** Lợi nhuận ròng vẫn đạt **+$8,260.63 (+55.07%)**, Max Drawdown chỉ nhích nhẹ lên **8.79%**.
+  - **Bảo toàn kế toán:** `Discrepancy = $0.000000` (Khớp tuyệt đối 100%).
 
 ---
 
