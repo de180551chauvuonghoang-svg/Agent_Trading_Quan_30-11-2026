@@ -53,7 +53,11 @@ class Settings(BaseSettings):
     mt5_bridge_order_rest_url: str = Field(default="http://127.0.0.1:8000", description="FastAPI REST endpoint gửi lệnh")
     mt5_bridge_auth_token: str = Field(default="")
 
-    # Telegram Alert Bot
+    # Macro LLM (Soft Filter)
+    gemini_api_key: Optional[str] = Field(default="", description="Google AI Studio API Key")
+
+    # Ops Notifications (Discord Webhook & Telegram)
+    discord_webhook_url: Optional[str] = Field(default=None, description="Discord Channel Webhook URL")
     telegram_bot_token: Optional[str] = Field(default=None)
     telegram_chat_id: Optional[str] = Field(default=None)
 
