@@ -7,7 +7,7 @@ from typing import Dict, Any, Optional, List
 import pandas as pd
 from src.config.settings import settings
 from src.core.logging import logger
-from src.core.redis import get_redis_client
+from src.core.redis_client import get_redis_client
 from src.data_ingestion.crypto_ws import BinanceFuturesLiveIngestion
 from src.data_ingestion.mt5_feed import MT5LiveFeed
 from src.data_ingestion.news_filter import HardNewsFilter
