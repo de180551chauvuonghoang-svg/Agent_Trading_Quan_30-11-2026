@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from src.config.settings import settings
+from src.config.freeze_guard import verify_freeze_integrity
 from src.core.logging import logger
 from src.database.sqlite_store import sqlite_store
 from src.api.signal_radar import signal_radar_scanner, compute_position_next_milestone
@@ -56,6 +57,11 @@ app.add_middleware(
 
 # Shared orchestrator instance (sẽ được gán khi khởi động từ main_paper.py)
 orchestrator_instance = None
+
+
+@app.on_event("startup")
+async def _verify_code_freeze_on_startup():
+    verify_freeze_integrity()
 
 def get_orchestrator():
     return orchestrator_instance

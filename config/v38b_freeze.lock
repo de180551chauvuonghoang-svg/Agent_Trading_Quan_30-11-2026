@@ -1,0 +1,24 @@
+{
+  "version": "3.8-B-FROZEN",
+  "frozen_at_utc": "2026-12-01T06:39:27.810361+00:00",
+  "file_count": 17,
+  "files": {
+    "src/backtest/portfolio_engine.py": "4d1d6d10272e6f11a4259696e673887ed1f6ea32373867bbaec0b7a009d5e410",
+    "src/config/settings.py": "ac876db4f6eedf3d499f2c3ae23410208adec0b2fcd3cda5ca68aa88d60210b4",
+    "src/execution/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "src/execution/binance_executor.py": "14cc1526866b4c7563f44e066862118e32a28f8465cbeca3cd0b9d09ef33f7ec",
+    "src/execution/mt5_executor.py": "7210fb413254a86f87f4bb632ccc4666ba50bec0c49bcb06cc8d63aef2432291",
+    "src/execution/mt5_reconciler.py": "0e2d6a98796235788049112f7589bb847edd6389e8b9f7ebdeb5f16070ec0ace",
+    "src/execution/reconciler.py": "d055c637f28698428fbdb3b5af9d43b0f194dc2f8d3c8d904cf8915a5f6d2049",
+    "src/risk/__init__.py": "5deff5ff81b0bb505aa511c087fe60ad9869fcdc3dedc322637d016a39577b3a",
+    "src/risk/microstructure_guards.py": "c7c94df5a6b42dbc71d89c68cd7448da3f9f4d3ce8b4e9b5f87a9206d24246a2",
+    "src/risk/portfolio_risk_manager.py": "663c4499a966ef11810b9531534381e19de031771fcc20aa63047af43f210430",
+    "src/risk/risk_manager.py": "fef41cceaec921869ffba4d526fff2071e35def734d0b945ca60022d3567ebe4",
+    "src/strategies/__init__.py": "1af551d6bca11cef1dff884734af458ebc9d70cc4a4eaf0e1e27da569bc5a73f",
+    "src/strategies/gold_scalp_strategy.py": "ee7cb1b815022e28da55bd4b78dd1ddd215ca850f66060625c9fa5960d54ea9f",
+    "src/strategies/gold_strategy.py": "78db10b743c88edc55082d47eb880ec3788d539d38a863ff2381ab305714d6af",
+    "src/strategies/intraday_breakout_strategy.py": "7feee59c538e14a3b6bfedf010fc2216009e6f4172af14eb6801ccb429c97cd0",
+    "src/strategies/regime_trend_strategy.py": "841a66e7ec8f70b824b20956b854f64ea53032fdf2e7e0f277eb5fa2ef15ea53",
+    "src/strategies/trend_atr_strategy.py": "5aef30b806d5d57b7f024d0826fe52f49902d9d7c609fa0519d7df6b0354dc5d"
+  }
+}

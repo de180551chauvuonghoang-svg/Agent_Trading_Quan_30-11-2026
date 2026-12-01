@@ -120,6 +120,9 @@ class PaperTradingOrchestrator:
 
     async def initialize(self):
         """Khởi động hệ thống theo quy trình chuẩn Production."""
+        from src.config.freeze_guard import verify_freeze_integrity
+        verify_freeze_integrity()
+
         logger.info("==================================================")
         logger.info("KHỞI TẠO HỆ THỐNG QUANT MULTI-MARKET PAPER TRADING")
         logger.info(f"Crypto Enabled: {self.enable_crypto} | Gold MT5 Enabled: {self.enable_gold}")
