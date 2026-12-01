@@ -3,6 +3,8 @@
 Hệ sinh thái giao dịch định lượng đa tài sản, chịu lỗi cao (fault-tolerant) với kiến trúc phân tán kết hợp giữa Binance Futures Testnet/Live và MetaTrader 5 (MT5).
 
 > 📘 **Tài liệu chiến lược & kết quả kiểm nghiệm:**
+> - [Báo cáo Kiểm định Tối ưu Lợi nhuận Alpha v3.8-C (<10% Max DD Cap)](docs/backtest_results_v38c_profit_upgrade.md)
+> - [Biểu đồ Trực quan HTML Kiểm định Alpha v3.8-C](reports/v38c_profit_upgrade_report.html)
 > - [Báo cáo Kiểm toán Chuẩn Tổ Chức Alpha v3.9 (Statistical Audit DSR/PBO/Monte Carlo & Guards)](docs/backtest_results_v39_institutional.md)
 > - [Biểu đồ Trực quan HTML Kiểm toán Alpha v3.9 (Fan Chart & PBO)](reports/v39_institutional_report.html)
 > - [Trích xuất Công thức Toán học & Hệ thống hóa `tmb_quant` (QM5H v1.0)](docs/knowledge_extracted_for_review.md)

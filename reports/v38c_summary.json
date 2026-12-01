@@ -1,0 +1,14 @@
+{
+  "verdict": "REJECTED \u2014 KEEP ALPHA v3.8-B",
+  "approved": false,
+  "tilt": "60/40",
+  "gold_cap": 9000.0,
+  "crypto_cap": 6000.0,
+  "crypto_risk": 0.01008,
+  "gold_risk": 0.01344,
+  "crypto_max_pyramids": 1,
+  "net_pnl": 9681.96,
+  "max_dd": 8.76,
+  "stress_max_dd": 8.5,
+  "oos_sharpe": 0.62
+}

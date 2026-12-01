@@ -71,7 +71,7 @@ class BinanceFuturesExecutor:
     def _sign_params(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Tự động thêm timestamp (đã bù lệch đồng hồ), recvWindow và chữ ký HMAC SHA256."""
         signed_params = params.copy()
-        signed_params.setdefault("recvWindow", 10000)
+        signed_params.setdefault("recvWindow", 15000)
         signed_params["timestamp"] = int(time.time() * 1000) + self._time_offset_ms
         query_string = "&".join(f"{k}={v}" for k, v in sorted(signed_params.items()))
         signature = hmac.new(
@@ -183,22 +183,10 @@ class BinanceFuturesExecutor:
 
     async def get_open_orders(self, symbol: Optional[str] = None, client: Optional[httpx.AsyncClient] = None) -> List[Dict[str, Any]]:
         """Lấy danh sách các lệnh chờ (Open Orders) trên sàn."""
-        url = f"{self.base_url}/fapi/v1/openOrders"
         req_params: Dict[str, Any] = {}
         if symbol:
             req_params["symbol"] = symbol.upper()
-        params = self._sign_params(req_params)
-        headers = self._get_headers()
-
-        async def _call(c: httpx.AsyncClient):
-            resp = await c.get(url, params=params, headers=headers, timeout=10.0)
-            resp.raise_for_status()
-            return resp.json()
-
-        if client:
-            return await _call(client)
-        async with httpx.AsyncClient() as async_client:
-            return await _call(async_client)
+        return await self._signed_get("/fapi/v1/openOrders", params=req_params, client=client)
 
     async def place_market_order_with_sl(
         self,
