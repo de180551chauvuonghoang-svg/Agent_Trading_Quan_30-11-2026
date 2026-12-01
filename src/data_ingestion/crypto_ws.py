@@ -186,6 +186,7 @@ class BinanceFuturesLiveIngestion:
 
             candle = {
                 "timestamp": datetime.fromtimestamp(k.get("t", 0) / 1000.0, tz=timezone.utc),
+                "close_time": int(k.get("T", k.get("t", 0))),
                 "open": float(k.get("o", 0.0)),
                 "high": float(k.get("h", 0.0)),
                 "low": float(k.get("l", 0.0)),

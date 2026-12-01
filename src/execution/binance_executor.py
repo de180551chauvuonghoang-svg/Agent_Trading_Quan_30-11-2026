@@ -48,11 +48,31 @@ class BinanceFuturesExecutor:
         self.base_url = (
             settings.binance_fapi_testnet_url if is_testnet else settings.binance_fapi_live_url
         )
+        self._time_offset_ms: int = 0
+        self._last_time_sync: float = 0.0
+
+    async def sync_time(self, client: Optional[httpx.AsyncClient] = None) -> int:
+        """Đồng bộ độ lệch đồng hồ giữa máy cục bộ và Binance Server (/fapi/v1/time)."""
+        url = f"{self.base_url}/fapi/v1/time"
+
+        async def _fetch(c: httpx.AsyncClient) -> int:
+            resp = await c.get(url, timeout=5.0)
+            resp.raise_for_status()
+            server_ms = int(resp.json().get("serverTime", int(time.time() * 1000)))
+            self._time_offset_ms = server_ms - int(time.time() * 1000)
+            self._last_time_sync = time.monotonic()
+            return self._time_offset_ms
+
+        if client:
+            return await _fetch(client)
+        async with httpx.AsyncClient() as async_client:
+            return await _fetch(async_client)
 
     def _sign_params(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Tự động thêm timestamp và tạo chữ ký HMAC SHA256."""
+        """Tự động thêm timestamp (đã bù lệch đồng hồ), recvWindow và chữ ký HMAC SHA256."""
         signed_params = params.copy()
-        signed_params["timestamp"] = int(time.time() * 1000)
+        signed_params.setdefault("recvWindow", 10000)
+        signed_params["timestamp"] = int(time.time() * 1000) + self._time_offset_ms
         query_string = "&".join(f"{k}={v}" for k, v in sorted(signed_params.items()))
         signature = hmac.new(
             self.api_secret.encode("utf-8"),
@@ -61,6 +81,34 @@ class BinanceFuturesExecutor:
         ).hexdigest()
         signed_params["signature"] = signature
         return signed_params
+
+    async def _signed_get(self, path: str, params: Optional[Dict[str, Any]] = None, client: Optional[httpx.AsyncClient] = None) -> Any:
+        """Gửi GET request đã ký, tự đồng bộ lại giờ nếu gặp lỗi -1021 Timestamp."""
+        url = f"{self.base_url}{path}"
+        headers = self._get_headers()
+        raw_params = params or {}
+
+        async def _call(c: httpx.AsyncClient):
+            if self._last_time_sync == 0.0 or (time.monotonic() - self._last_time_sync) > 1800:
+                try:
+                    await self.sync_time(c)
+                except Exception:
+                    pass
+            signed = self._sign_params(raw_params)
+            resp = await c.get(url, params=signed, headers=headers, timeout=10.0)
+            if resp.status_code == 400 and "-1021" in resp.text:
+                await self.sync_time(c)
+                signed = self._sign_params(raw_params)
+                resp = await c.get(url, params=signed, headers=headers, timeout=10.0)
+            if resp.is_error:
+                logger.warning(f"[Binance API {resp.status_code}] {path}: {resp.text}")
+            resp.raise_for_status()
+            return resp.json()
+
+        if client:
+            return await _call(client)
+        async with httpx.AsyncClient() as async_client:
+            return await _call(async_client)
 
     def _get_headers(self) -> Dict[str, str]:
         return {
@@ -93,25 +141,13 @@ class BinanceFuturesExecutor:
 
     async def get_account_balance(self, client: Optional[httpx.AsyncClient] = None) -> Dict[str, float]:
         """Lấy số dư khả dụng và tổng vốn Equity thực tế từ sàn."""
-        url = f"{self.base_url}/fapi/v2/account"
-        params = self._sign_params({})
-        headers = self._get_headers()
-
-        async def _call(c: httpx.AsyncClient):
-            resp = await c.get(url, params=params, headers=headers, timeout=10.0)
-            resp.raise_for_status()
-            data = resp.json()
-            total_margin = float(data.get("totalMarginBalance", 10000.0))
-            available_balance = float(data.get("availableBalance", 10000.0))
-            return {
-                "equity": total_margin,
-                "available_balance": available_balance
-            }
-
-        if client:
-            return await _call(client)
-        async with httpx.AsyncClient() as async_client:
-            return await _call(async_client)
+        data = await self._signed_get("/fapi/v2/account", client=client)
+        total_margin = float(data.get("totalMarginBalance", 10000.0))
+        available_balance = float(data.get("availableBalance", 10000.0))
+        return {
+            "equity": total_margin,
+            "available_balance": available_balance
+        }
 
     async def get_account_info(self, client: Optional[httpx.AsyncClient] = None) -> Dict[str, float]:
         """Alias cho get_account_balance tương thích với các orchestrator."""
@@ -128,34 +164,22 @@ class BinanceFuturesExecutor:
 
     async def get_open_positions(self, client: Optional[httpx.AsyncClient] = None) -> List[Dict[str, Any]]:
         """Lấy danh sách các vị thế đang thực sự mở trên Binance (positionAmt != 0)."""
-        url = f"{self.base_url}/fapi/v2/positionRisk"
-        params = self._sign_params({})
-        headers = self._get_headers()
-
-        async def _call(c: httpx.AsyncClient):
-            resp = await c.get(url, params=params, headers=headers, timeout=10.0)
-            resp.raise_for_status()
-            data = resp.json()
-            open_pos = []
-            for item in data:
-                amt = float(item.get("positionAmt", 0.0))
-                if abs(amt) > 0:
-                    open_pos.append({
-                        "symbol": item.get("symbol"),
-                        "position_amt": amt,
-                        "entry_price": float(item.get("entryPrice", 0.0)),
-                        "mark_price": float(item.get("markPrice", 0.0)),
-                        "unrealized_profit": float(item.get("unRealizedProfit", 0.0)),
-                        "liquidation_price": float(item.get("liquidationPrice", 0.0)),
-                        "leverage": int(item.get("leverage", 1)),
-                        "side": "BUY" if amt > 0 else "SELL"
-                    })
-            return open_pos
-
-        if client:
-            return await _call(client)
-        async with httpx.AsyncClient() as async_client:
-            return await _call(async_client)
+        data = await self._signed_get("/fapi/v2/positionRisk", client=client)
+        open_pos = []
+        for item in data:
+            amt = float(item.get("positionAmt", 0.0))
+            if abs(amt) > 0:
+                open_pos.append({
+                    "symbol": item.get("symbol"),
+                    "position_amt": amt,
+                    "entry_price": float(item.get("entryPrice", 0.0)),
+                    "mark_price": float(item.get("markPrice", 0.0)),
+                    "unrealized_profit": float(item.get("unRealizedProfit", 0.0)),
+                    "liquidation_price": float(item.get("liquidationPrice", 0.0)),
+                    "leverage": int(item.get("leverage", 1)),
+                    "side": "BUY" if amt > 0 else "SELL"
+                })
+        return open_pos
 
     async def get_open_orders(self, symbol: Optional[str] = None, client: Optional[httpx.AsyncClient] = None) -> List[Dict[str, Any]]:
         """Lấy danh sách các lệnh chờ (Open Orders) trên sàn."""
