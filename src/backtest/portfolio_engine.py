@@ -523,6 +523,7 @@ class MultiAssetPortfolioBacktester:
                 # 2. Step B: Trigger nhồi lệnh Pyramiding khi đóng nến vượt đỉnh/đáy mới
                 if (
                     self.enable_pyramiding
+                    and self.crypto_max_pyramids >= 1
                     and pos["is_breakeven_moved"]
                     and pos.get("pyramid_count", 0) == 0
                     and pos.get("pyramid_leg") is None
